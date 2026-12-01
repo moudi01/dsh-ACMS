@@ -5,6 +5,7 @@ export function withAttemptUsage(attempt, fact) {
   const ref = attempt.execution;
   if (!validExecution(ref) || ref.attemptId !== attempt.id || ref.provider !== attempt.provider || ref.model !== attempt.model ||
     ref.contextKey !== attempt.contextKey || ref.generation !== attempt.taskGeneration || ref.kind !== attempt.kind) return attempt;
+  if (fact.status === 'stopped' && fact.undispatchedRunKey === ref.runKey && !attempt.preflightOnly) return { ...attempt, preflightOnly: true };
   const usage = normalizedReceiptUsage(ref, fact.meteredUsage);
   if (!usage || !Number.isFinite(Date.parse(fact.finishedAt))) return attempt;
   return { ...attempt, meteredUsage: { ...usage, finishedAt: fact.finishedAt } };

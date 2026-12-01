@@ -128,7 +128,7 @@ export class Engine {
       }
       // Account for the execution whether or not its business result can still
       // be applied. Keep the usage once on the attempt, not in recovery events.
-      if (fact.meteredUsage) {
+      if (fact.meteredUsage || fact.undispatchedRunKey) {
         const accounted = withAttemptUsage(previous, fact);
         if (accounted !== previous) previous = this.store.transaction(() => this.store.put('attempts', accounted));
         const { meteredUsage, ...recovery } = fact;
@@ -577,7 +577,7 @@ export class Engine {
     });
   }
   async execute(attempt, controller) {
-    let activation, cleanupFailure, recoveryFailure, preparingWorkspace = false, deliveredResult = false, preflight, authorization;
+    let activation, cleanupFailure, recoveryFailure, preparingWorkspace = false, deliveredResult = false, preflight, authorization, usageReceipt;
     let costLaunchInvoked = false;
     const timeout = setTimeout(() => controller.abort(new Error('Execution timeout')), this.company.policy().turnTimeoutMs);
     try {
@@ -698,7 +698,18 @@ export class Engine {
       });
       if (admission.denied || admission.quoteOnly) return;
       authorization = admission.authorization;
-      const onAccepted = () => this.conversations?.accepted(attempt);
+      const onAccepted = () => this.store.transaction(() => {
+        this.fenced();
+        const deliveredIds = [];
+        for (const notificationId of attempt.notificationIds ?? []) {
+          const notice = this.store.require('notifications', notificationId);
+          if (notice.status !== 'pending') continue;
+          this.store.put('notifications', { ...notice, status: 'delivered', deliveredAt: now(), attemptId: attempt.id });
+          deliveredIds.push(notificationId);
+        }
+        if (deliveredIds.length) this.store.event('notifications.delivered', attempt.id, { notificationIds: deliveredIds, agentId: attempt.agentId }, SYSTEM);
+        this.conversations?.accepted(attempt);
+      });
       const input = { task, attempt, agent, routeSelection: preflight.selection, prompt, signal: controller.signal, assertCurrent, onAccepted };
       const dispatchInput = () => {
         if (!taskReviewContext && !workHandoff) return input;
@@ -728,16 +739,8 @@ export class Engine {
         task = assertCurrent();
         activation = await this.adapter.start({ ...dispatchInput(), task });
       }
-      this.store.transaction(() => {
-        this.fenced();
-        for (const notificationId of attempt.notificationIds ?? []) {
-          const notification = this.store.require('notifications', notificationId);
-          this.store.put('notifications', { ...notification, status: 'delivered', deliveredAt: now(), attemptId: attempt.id });
-        }
-        if (attempt.notificationIds?.length) this.store.event('notifications.delivered', attempt.id, { notificationIds: attempt.notificationIds, agentId: attempt.agentId }, SYSTEM);
-      });
       this.store.transaction(() => { this.fenced(); this.store.put('attempts', { ...this.store.require('attempts', attempt.id), childId: activation.childId, parentId: activation.parentId, provider: activation.provider ?? attempt.provider, model: activation.model ?? attempt.model, reasoningEffort: activation.reasoningEffort ?? null }); });
-      if (activation.accepted !== false) this.conversations?.accepted(attempt);
+      if (activation.accepted !== false) onAccepted();
       const raw = await activation.result; deliveredResult = true; controller.signal.throwIfAborted();
       const output = parseResult(raw); this.conversations?.finished(attempt, output); await this.accept(attempt, output, controller.signal);
     } catch (error) {
@@ -777,9 +780,8 @@ export class Engine {
       if (!discardResult && !attempt.deferredReplayAt && !cleanupFailure && !recoveryFailure && saved?.execution && saved.provider?.startsWith('paired:')) {
         let fact;
         try { fact = await this.adapter.reconcile?.(saved); } catch {}
-        if (fact?.status !== 'stopped' || fact.cleanupConfirmed !== true) {
-          recoveryFailure = Object.assign(new Error(`执行结果尚需核对：${error.message}; ${fact?.reason ?? '无法读取可靠结束回执'}`, { cause: error }), { code: 'RESULT_RECONCILIATION_REQUIRED', recoveryRequired: true });
-        }
+        if (fact?.status === 'stopped' && fact.cleanupConfirmed === true) usageReceipt = fact;
+        else recoveryFailure = Object.assign(new Error(`执行结果尚需核对：${error.message}; ${fact?.reason ?? '无法读取可靠结束回执'}`, { cause: error }), { code: 'RESULT_RECONCILIATION_REQUIRED', recoveryRequired: true });
       }
       const failure = cleanupFailure ?? recoveryFailure ?? (controller.signal.aborted ? controller.signal.reason : error);
       let observed = preflight;
@@ -803,8 +805,7 @@ export class Engine {
           assert(disposal?.cleanupConfirmed === true && matchesTaskCostAuthorization(authorization, disposal),
             'COST_CLEANUP_UNCONFIRMED', '金额受限执行未确认同一预留的进程清理。');
         }
-        let usageReceipt;
-        if (this.store.ownsLease(this.owner, this.epoch)) {
+        if (!usageReceipt && this.store.ownsLease(this.owner, this.epoch)) {
           const current = this.store.require('attempts', attempt.id);
           const pairedReview = current.reviewResultRejected && current.provider?.startsWith('paired:') && !authorization;
           if (pairedReview || (!current.meteredUsage && current.execution?.runtime === 'codex-app-server')) {
