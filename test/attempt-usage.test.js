@@ -10,6 +10,7 @@ import { createRoutes } from '../src/host/http.js';
 import { Store } from '../src/core/store.js';
 import { executionIdentity, ExecutionReceipt, readExecution } from '../src/runtime/execution-receipt.js';
 import { withAttemptUsage } from '../src/runtime/attempt-usage.js';
+import { startOwnedProcess } from '../src/runtime/owned-process.js';
 import { fixture, taskWaitDiagnostics, until } from './helpers.js';
 
 const runner = fileURLToPath(new URL('./fixtures/recovery-runtime.mjs', import.meta.url));
@@ -22,6 +23,66 @@ async function view(f, params, status = 200, pathname = '/api/acms/usage') {
 }
 
 const summary = (f, params, status) => view(f, params, status, '/api/acms/usage/summary');
+
+for (const protocol of ['runner', 'codex-app-server']) {
+  for (const cutoff of ['before-start', 'before-request', 'after-acceptance']) {
+    test(`${protocol} reaching its runtime cap ${cutoff} preserves owner notification and usage evidence`, { skip: process.platform !== 'win32' }, async t => {
+      const f = await fixture(t), calls = path.join(f.root, 'model-requests.jsonl');
+      f.command('policy.update', { patch: { maxGoalRuntimeMs: 1000 } });
+      const model = { id: 'paired:dispatch-fixture', name: 'Dispatch fixture', model: 'fixture-model', reasoningEffort: 'high',
+        runtime: protocol, persistent: false, command: process.execPath, args: [runner, protocol, calls, 'complete'] };
+      f.store.transaction(() => f.store.put('externalModels', model));
+      const task = f.task();
+      f.command('task.edit', { id: task.id, patch: { title: 'Owner updated task' } });
+      const [notice] = f.store.list('notifications');
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      f.engine.kick = () => {}; // Run the next scheduler tick only at the chosen dispatch boundary.
+      let retry = false;
+      const accepted = cutoff === 'after-acceptance';
+      const paired = new PairedRuntimes(f.company, f.dataDir, { ownedProcess: async (spec, options) => {
+        if (!retry && cutoff === 'before-start') t.mock.timers.tick(1000);
+        const argv = !retry && accepted ? [...spec.argv.slice(0, -1), 'hold'] : spec.argv;
+        const child = await startOwnedProcess({ ...spec, argv }, options);
+        if (!retry && cutoff === 'before-request') t.mock.timers.tick(1000);
+        return child;
+      } });
+      const adapter = new DshAdapter({ get: () => null, subagents: { providers: new Map() } }, f.company, f.dataDir, { paired });
+      const prompts = [];
+      f.engine.adapter = { reconcile: attempt => adapter.reconcile(attempt), start: input => {
+        prompts.push(input.prompt);
+        return adapter.start(input);
+      } };
+      await f.start();
+      await f.engine.tick();
+      if (accepted) {
+        await until(() => f.store.require('notifications', notice.id).status === 'delivered');
+        await until(() => readFile(calls, 'utf8').then(Boolean, () => false));
+        t.mock.timers.tick(1000);
+        await f.engine.tick();
+      }
+      await until(() => !f.engine.live.size);
+      const [attempt] = f.store.list('attempts');
+      assert.equal(f.store.require('tasks', task.id).blocker?.kind, 'budget');
+      assert.equal(attempt.status, 'interrupted');
+      assert.equal(attempt.cleanupPending, false);
+      assert.equal(paired.running.size, 0);
+      assert.equal((await view(f, { taskId: task.id })).attempts[0].state, accepted ? 'unknown' : 'not-executed');
+      assert.equal(f.store.require('notifications', notice.id).status, accepted ? 'delivered' : 'pending');
+      if (!accepted) await assert.rejects(readFile(calls), { code: 'ENOENT' });
+      const goal = f.store.require('goals', f.goal.id);
+      f.command('goal.runtime.extend', { id: goal.id, expectedRevision: goal.revision, additionalRuntimeMs: 1000 });
+      retry = true;
+      await f.engine.tick();
+      await until(() => !f.engine.live.size);
+      const attempts = f.store.list('attempts');
+      assert.equal(attempts[1].status, 'completed');
+      assert.equal(prompts[1].includes(notice.id), !accepted);
+      assert.equal(f.store.require('notifications', notice.id).attemptId, attempts[accepted ? 0 : 1].id);
+      assert.equal(f.store.page().entries.filter(row => row.type === 'notifications.delivered').length, 1);
+      assert.equal((await readFile(calls, 'utf8')).trim().split('\n').length, accepted ? 2 : 1);
+    });
+  }
+}
 
 test('full usage summaries cover retained attempts independently of page, route group, and other goals', async t => {
   const f = await fixture(t), a = f.task(), b = f.task();

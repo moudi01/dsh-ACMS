@@ -117,14 +117,15 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
     try { assertNoUnknownRuns(this.dataDir, modelId, this.receipts); receipt = new ExecutionReceipt(this.dataDir, ref); }
     catch (error) { throw cleanupError(`执行台账拒绝重复或未知执行：${error.message}`, error); }
     this.receipts.add(ref.runKey);
-    let response, failure;
+    // Once writing the request starts, a missing acknowledgement cannot prove it never ran.
+    let response, failure, dispatchStarted = false;
     try {
       receipt.update({ status: 'running' });
-      response = await this.runRunner(modelId, { ...input, execution: ref }, signal);
+      response = await this.runRunner(modelId, { ...input, execution: ref, onDispatch: () => { dispatchStarted = true; } }, signal);
       return response;
     } catch (error) { failure = error; throw error; }
     finally {
-      try { receipt.finish(response, failure); }
+      try { receipt.finish(response, failure, { requestNotSent: !dispatchStarted }); }
       catch (error) { failure = cleanupError(`无法发布可靠清理回执：${error.message}`, error); throw failure; }
       finally {
         this.receipts.delete(ref.runKey);
@@ -140,7 +141,7 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
     if (held) throw cleanupError(held.cleanupError || '此执行器仍有未确认清理的执行，需先核对进程容器');
     assert(input.mode !== 'probe' || model.probeSupported !== false, 'PAIRED_PROBE_UNSUPPORTED', `此运行环境暂不支持无工具检测：${model.probeReason}`);
     if (model.runtime === 'codex-app-server') return this.runCodex(model, input, signal);
-    const { beforeDispatch, ...requestInput } = input;
+    const { beforeDispatch, onDispatch, ...requestInput } = input;
     const request = { ...requestInput, protocol: PROTOCOL, requestId, model: model.model, reasoningEffort: model.reasoningEffort, approvalPolicy: 'never', sandbox: input.mode === 'probe' ? 'read-only' : 'workspace-write', retainContext: input.mode === 'task' && model.persistent && !input.freshContext };
     await fs.mkdir(input.cwd, { recursive: true }); signal?.throwIfAborted();
     const run = { modelId, attemptId: input.attemptId }; this.running.set(requestId, run);
@@ -160,7 +161,11 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
       if (signal?.aborted) abort();
       else {
         beforeDispatch?.();
-        child.stdin.end(JSON.stringify(request), () => { if (!failure && !signal?.aborted) input.onAccepted?.(); });
+        onDispatch();
+        child.stdin.end(JSON.stringify(request), error => {
+          if (error) return stop(error);
+          try { if (!failure && !signal?.aborted) input.onAccepted?.(); } catch (error) { stop(error); }
+        });
       }
       const outcome = await Promise.race([child.done, aborted.promise]);
       if (failure) throw failure;
@@ -209,7 +214,7 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
         permissionMode: 'acms-workspace', store, spawn: spec => this.ownedProcess({ ...spec, runMs: this.company.policy().turnTimeoutMs }, { spawn: this.spawn, cleanupMs: this.cleanupMs, signal, beforeStart: beforeDispatch }), env: { ELECTRON_RUN_AS_NODE: '1' },
         disposeGraceMs: 5000, startupTimeoutMs: 60000, turnTimeoutMs: this.company.policy().turnTimeoutMs,
         onAccepted: input.onAccepted,
-        beforeTurn: beforeDispatch,
+        beforeTurn: () => { beforeDispatch(); input.onDispatch(); },
         onNotification: (method, p) => {
           if (method === 'item/agentMessage/delta') { const item = run.messages.get(p.itemId) ?? { id: p.itemId, text: '' }; item.text = (item.text + p.delta).slice(-65536); run.messages.set(item.id, item); }
           if (method === 'item/completed' && p.item?.type === 'agentMessage') run.messages.set(p.item.id, { id: p.item.id, text: (p.item.text ?? '').slice(0,65536) });

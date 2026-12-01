@@ -64,7 +64,7 @@ export class ExecutionReceipt {
     this.value = { ...this.value, ...fields, updatedAt: new Date().toISOString() };
     atomicJson(this.paths.file, this.value);
   }
-  finish(response, error) {
+  finish(response, error, { requestNotSent = false } = {}) {
     if (error?.cleanupUncertain) {
       this.update({ status: 'reconciling', cleanupConfirmed: false, reason: error.message });
       return; // keep lock and resource hold
@@ -74,6 +74,7 @@ export class ExecutionReceipt {
     const reply = response && { ...response };
     if (reply) delete reply.meteredUsage;
     this.update({ status: response ? 'completed' : 'stopped', cleanupConfirmed: true,
+      ...(!response && requestNotSent ? { requestNotSent: true } : {}),
       finishedAt: new Date().toISOString(), response: reply ?? null, ...(meteredUsage ? { meteredUsage } : {}),
       reason: error?.message ?? '执行已结束，且自有进程树清理已确认' });
     unlinkSync(this.paths.lock); // publish the terminal receipt before unlocking
@@ -127,6 +128,7 @@ export function readExecution(dataDir, attempt) {
       return { ...unknownExecution(value.reason ?? (locked ? '执行锁仍存在；运行状态和进程树退出尚未确认' : '未收到已结束且清理完成的回执'), 'RECOVERY_PENDING'), ...progress };
     }
     if (!Number.isFinite(Date.parse(value.finishedAt))) return unknownExecution('结束回执缺少有效完成时间', 'RECOVERY_CORRUPT');
+    if (value.requestNotSent === true && (value.status !== 'stopped' || value.meteredUsage != null)) return unknownExecution('未派发回执含有冲突的执行证据', 'RECOVERY_CORRUPT');
     const usage = normalizedReceiptUsage(ref, value.meteredUsage);
     const evidence = usage ? { meteredUsage: usage } : {};
     if (value.status === 'completed') {
@@ -137,7 +139,8 @@ export function readExecution(dataDir, attempt) {
         reason: '身份匹配的完成回执与进程树清理已核实；恢复结果，无需模型调用', actions: [] };
     }
     if (value.response != null) return unknownExecution('停止回执含有冲突的完成结果', 'RECOVERY_CORRUPT');
-    return { status: 'stopped', cleanupConfirmed: true, ...(usage ? { finishedAt: value.finishedAt, ...evidence } : {}), reason: value.reason, actions: ['retry'] };
+    return { status: 'stopped', cleanupConfirmed: true, ...(value.requestNotSent === true ? { undispatchedRunKey: ref.runKey } : {}),
+      ...(usage ? { finishedAt: value.finishedAt, ...evidence } : {}), reason: value.reason, actions: ['retry'] };
   } catch (error) {
     return unknownExecution(`无法读取可靠执行状态：${error.code ?? error.name}；${error.message}`, error.code === 'ENOENT' ? 'RECOVERY_MISSING' : 'RECOVERY_CORRUPT');
   }

@@ -98,6 +98,66 @@ test('a live budget interruption does not start repair and can resume with an ex
   assert.equal(f.store.list('attempts').filter(a => a.taskId === task.id && a.status === 'completed').length, 1);
 });
 
+test('parallel preparation at the runtime cap cannot start a model between scheduler ticks', async t => {
+  const f = await fixture(t);
+  f.command('policy.update', { patch: { maxGoalRuntimeMs: 1000 } });
+  const first = f.task(), second = f.task({ title: 'Parallel preparation', agentId: 'reviewer' });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  f.engine.kick = () => {}; // Drive the scheduler explicitly to exercise the final dispatch gate.
+  const prepare = f.workspaces.prepare.bind(f.workspaces);
+  const release = Promise.withResolvers();
+  let preparing = 0;
+  f.workspaces.prepare = async (...args) => {
+    const workspace = await prepare(...args);
+    preparing++;
+    await release.promise;
+    return workspace;
+  };
+  try {
+    await f.start();
+    await f.engine.tick();
+    await until(() => preparing === 2);
+    t.mock.timers.tick(500); // Two preparing attempts consume exactly 1000 ms together.
+    release.resolve();
+    await until(() => f.engine.live.size === 0);
+    assert.equal(f.adapter.calls.length, 0);
+    for (const task of [first, second]) {
+      assert.equal(f.store.require('tasks', task.id).blocker?.kind, 'budget');
+      const attempt = f.store.list('attempts').find(row => row.taskId === task.id);
+      assert.equal(attempt.status, 'interrupted');
+      assert.equal(attempt.cleanupPending, false);
+      assert.equal(attempt.preflightOnly, true);
+    }
+    assert.equal(f.store.require('goals', f.goal.id).runtimeMs, 1000);
+  } finally { release.resolve(); }
+});
+
+for (const extend of [false, true]) {
+  test(`adapter setup reaching the cap ${extend ? 'honors a concurrent owner extension' : 'stops before launching'}`, async t => {
+    const f = await fixture(t);
+    f.command('policy.update', { patch: { maxGoalRuntimeMs: 1000 } });
+    const task = f.task();
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    f.engine.kick = () => {};
+    const start = f.adapter.start.bind(f.adapter);
+    f.adapter.start = async input => {
+      t.mock.timers.tick(1000);
+      if (extend) {
+        const goal = f.store.require('goals', f.goal.id);
+        f.command('goal.runtime.extend', { id: goal.id, expectedRevision: goal.revision, additionalRuntimeMs: 1000 });
+      }
+      input.assertCurrent();
+      return start(input);
+    };
+    await f.start();
+    await f.engine.tick();
+    await until(() => !f.engine.live.size);
+    assert.equal(f.adapter.calls.length, extend ? 1 : 0);
+    if (extend) assert.equal(f.store.list('attempts')[0].status, 'completed');
+    else assert.equal(f.store.require('tasks', task.id).blocker?.kind, 'budget');
+  });
+}
+
 test('an owner can extend a running goal once, with parallel usage and a durable audit', async t => {
   const f = await fixture(t);
   const policy = f.company.policy();
