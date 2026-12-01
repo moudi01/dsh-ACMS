@@ -218,6 +218,10 @@ export class Store {
     const rows = this.db.prepare("SELECT body FROM entities WHERE collection='goalCostAttempts' AND json_extract(body,'$.goalId')=?").iterate(goalId);
     for (const { body } of rows) yield JSON.parse(body);
   }
+  runningAndPreparingAttempts() {
+    return this.db.prepare(`SELECT body FROM entities WHERE collection='attempts'
+      AND json_extract(body,'$.status') IN ('preparing','running')`).all().map(row => JSON.parse(row.body));
+  }
   panelAttempts(liveIds) {
     const activeStatuses = LIVE_ATTEMPT_STATUSES.map(() => '?').join(',');
     return this.db.prepare(`WITH recent AS (

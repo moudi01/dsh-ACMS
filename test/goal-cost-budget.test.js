@@ -259,6 +259,22 @@ test('stale and delayed charges remain reserved through purge, disk restart and 
   } finally { await engine.stop(); reopened.close(); }
 });
 
+test('reaching the runtime cap during a cost quote releases the unlaunched reservation', async t => {
+  const f = await fixture(t), target = goal(f, '0.000007'), task = f.task({ goalId: target.id });
+  f.command('policy.update', { patch: { maxGoalRuntimeMs: 1000 } });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const priced = fixedCostAdapter(f, { quoteFor() { t.mock.timers.tick(1000); return '7'; } });
+  f.engine.adapter = priced.adapter;
+  await f.start();
+  await waiting(f, task, current => current.blocker?.kind === 'budget');
+  assert.equal(priced.authorizations.length, 0);
+  const [row] = rows(f.store);
+  assert.equal(row.source, 'host-no-dispatch');
+  assert.equal(row.amountMicros, '0');
+  assert.equal(budget(f.store, target.id).reservedMicros, '0');
+  assert.equal(f.store.require('attempts', row.id).preflightOnly, true);
+});
+
 test('a startup failure with no activation keeps its reservation until restart verifies process and charge', async t => {
   const f = await fixture(t), target = goal(f, '0.000007'), task = f.task({ goalId: target.id });
   const priced = fixedCostAdapter(f, { throwOnStart: true });
