@@ -18,13 +18,15 @@ if (protocol === 'runner') {
     if (r.method === 'initialize') reply({});
     if (r.method === 'thread/start' || r.method === 'thread/resume') {
       if (p.approvalPolicy !== 'never' || p.sandbox !== 'workspace-write') throw new Error('Permission policy changed');
-      reply({ thread: { id: 'fixture-thread', ephemeral: false }, model: p.model });
+      reply({ thread: { id: 'fixture-thread', ephemeral: false }, model: p.model, modelProvider: 'fixture-channel', serviceTier: null });
     }
     if (r.method === 'turn/start') {
       mark(); reply({ turn: { id: 'fixture-turn' } });
       notice('turn/started', { threadId: 'fixture-thread', turn: { id: 'fixture-turn', status: 'inProgress' } });
       notice('item/agentMessage/delta', { threadId: 'fixture-thread', turnId: 'fixture-turn', itemId: 'fixture-message', delta: 'Protocol fixture progress' });
       if (behavior !== 'hold') {
+        if (behavior.includes('reroute')) notice('model/rerouted', { threadId: 'fixture-thread', turnId: 'fixture-turn',
+          fromModel: 'protocol-fixture', toModel: 'other-fixture', reason: 'highRiskCyberActivity' });
         if (behavior.startsWith('usage')) {
           const tokens = n => ({ inputTokens: n * 4, cachedInputTokens: n * 2, outputTokens: n, reasoningOutputTokens: n, totalTokens: n * 5 });
           for (const [total, last] of [[2, 2], [2, 2], [5, 3]]) notice('thread/tokenUsage/updated', {

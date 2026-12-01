@@ -195,6 +195,8 @@ const usageState = { reported: '已报告', pending: '等待终态或核对', un
 function UsageTotals({ report, coverageLabel, title }) {
   return <>
     <p>{coverageLabel} · {Object.entries(report.coverage).map(([state, count]) => `${usageState[state]} ${count}`).join(' · ')}</p>
+    {report.estimatedCost && <p>估算费用小计 {report.estimatedCost.subtotalPicoUsd === null ? '未知' : formatUsd(report.estimatedCost.subtotalPicoUsd, 12)}
+      {' · '}已估价 {report.estimatedCost.estimated} 次 · 金额未知 {report.estimatedCost.unknown} 次</p>}
     <h4>{title}</h4>
     <dl className="acms-definition">
       {Object.entries(report.summary).map(([field, row]) => <React.Fragment key={field}><dt>{usageLabels[field]}</dt>
@@ -220,7 +222,7 @@ function GoalAttemptUsage({ goalId, tasks }) {
   const scopeLabel = taskId ? '任务' : '目标';
   return <section className="acms-review-state" aria-label="模型执行用量">
     <h3>模型执行用量</h3>
-    <p className="acms-sectionnote">此处仅统计 ACMS 任务执行报告的 token。服务账单和订阅额度有独立口径。</p>
+    <p className="acms-sectionnote">此处统计 ACMS 任务报告的 token 和按所有者本地费率估算的费用。外部对话和监控在统计范围之外。服务账单、订阅额度和目标金额授权分别核算。</p>
     <Field label="用量范围"><select value={taskId} disabled={loading} onChange={event => {
       setTaskId(event.target.value); setResult(null); setError('');
     }}><option value="">整个目标</option>{tasks.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}</select></Field>
@@ -252,6 +254,9 @@ function GoalAttemptUsage({ goalId, tasks }) {
       </summary>
         <p>{item.startedAt ? new Date(item.startedAt).toLocaleString('zh-CN') : '时间未知'} · {item.kind ?? '类型未知'} · <code>{item.id}</code></p>
         <p>{item.provider ?? '路由未知'}{item.llmProvider && ` / ${item.llmProvider}`} · 思考深度 {item.reasoningEffort ?? '未知'}</p>
+        {item.reroutedTurn && <p>{item.reroutedTurn.status === 'confirmed' ? '本轮出现模型改派，无法归入单一模型。' : '服务端改派通知的轮次归属不明确。'}</p>}
+        {item.costEstimate ? <UsageEstimate estimate={item.costEstimate} /> :
+          ['unknown', 'reported'].includes(item.state) && <p>估算费用未知</p>}
         {item.usage && <><p>来源 {item.usage.source}</p><dl className="acms-definition">
           {Object.entries(item.usage.counts).map(([field, count]) => <React.Fragment key={field}><dt>{usageLabels[field]}</dt><dd>{count ?? '未知'}</dd></React.Fragment>)}
         </dl></>}
@@ -270,10 +275,22 @@ function GoalRuntimeBudget({ goal, data, open, busy, runtimeNow }) {
     {canExtendGoalRuntime(goal) && <ActionButton reason={busy ? '正在保存，请稍候' : ''} onClick={() => open('goalRuntime', goal)}>追加目标执行额度</ActionButton>}
   </section>;
 }
+function UsageEstimate({ estimate }) {
+  const { rate } = estimate;
+  return <><p>估算费用 {formatUsd(estimate.amountPicoUsd, 12)} · {rate.modelProvider} / {rate.model} · 服务层级 {rate.serviceTier ?? '默认'}</p>
+    <p>每百万 token 单价 · 未缓存输入 {usdFromMicros(rate.uncachedInputMicros)} · 缓存读取 {usdFromMicros(rate.cachedInputMicros)} · 输出 {usdFromMicros(rate.outputMicros)}</p>
+    <p>费率来源 {rate.source} · 版本 {rate.version} · 生效 {rate.effectiveFrom} 至 {rate.expiresAt}</p>
+    <p>读取费率 {rate.capturedAt}{rate.requestSubmittedAt && ` · 请求提交 ${rate.requestSubmittedAt}`} · SHA-256 <code>{rate.fingerprint}</code></p></>;
+}
+
+function formatUsd(value, scale) {
+  const digits = String(value).padStart(scale + 1, '0');
+  const fraction = digits.slice(-scale).replace(/0+$/, '').padEnd(2, '0');
+  return `US$${digits.slice(0, -scale)}.${fraction}`;
+}
+
 export function usdFromMicros(value) {
-  const digits = String(value).padStart(7, '0');
-  const fraction = digits.slice(-6).replace(/0+$/, '').padEnd(2, '0');
-  return `US$${digits.slice(0, -6)}.${fraction}`;
+  return formatUsd(value, 6);
 }
 
 const forecastReasons = {

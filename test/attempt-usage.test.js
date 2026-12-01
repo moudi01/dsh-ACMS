@@ -3,13 +3,18 @@ import test from 'node:test';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol';
 import { DshAdapter } from '../src/adapters/dsh.js';
 import { PairedRuntimes } from '../src/adapters/paired.js';
 import { defaultSimulation } from '../src/adapters/simulated.js';
 import { createRoutes } from '../src/host/http.js';
+import { Company } from '../src/core/domain.js';
 import { Store } from '../src/core/store.js';
+import { Engine } from '../src/runtime/engine.js';
+import { WorkspaceManager } from '../src/runtime/workspaces.js';
 import { executionIdentity, ExecutionReceipt, readExecution } from '../src/runtime/execution-receipt.js';
 import { withAttemptUsage } from '../src/runtime/attempt-usage.js';
+import { captureCodexUsageRate } from '../src/runtime/codex-usage-cost.js';
 import { startOwnedProcess } from '../src/runtime/owned-process.js';
 import { fixture, taskWaitDiagnostics, until } from './helpers.js';
 
@@ -24,8 +29,13 @@ async function view(f, params, status = 200, pathname = '/api/acms/usage') {
 
 const summary = (f, params, status) => view(f, params, status, '/api/acms/usage/summary');
 
+const priceRow = { provider: 'paired:metering-fixture', model: 'protocol-fixture', modelProvider: 'fixture-channel', serviceTier: null,
+  uncachedInputMicros: '3', cachedInputMicros: '1', outputMicros: '5' };
+const priceSheet = { schema: 'acms-codex-usage-rates/1', unit: 'USD-micros-per-million-tokens', source: 'Owner fixture',
+  version: 'v1', effectiveFrom: '2026-01-01T00:00:00Z', expiresAt: '2099-01-01T00:00:00Z', routes: [priceRow] };
+
 for (const protocol of ['runner', 'codex-app-server']) {
-  for (const cutoff of ['before-start', 'before-request', 'after-acceptance']) {
+  for (const cutoff of ['before-start', 'before-request', 'after-acceptance', ...(protocol === 'codex-app-server' ? ['after-price-write'] : [])]) {
     test(`${protocol} reaching its runtime cap ${cutoff} preserves owner notification and usage evidence`, { skip: process.platform !== 'win32' }, async t => {
       const f = await fixture(t), calls = path.join(f.root, 'model-requests.jsonl');
       f.command('policy.update', { patch: { maxGoalRuntimeMs: 1000 } });
@@ -38,6 +48,15 @@ for (const protocol of ['runner', 'codex-app-server']) {
       t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
       f.engine.kick = () => {}; // Run the next scheduler tick only at the chosen dispatch boundary.
       let retry = false;
+      if (cutoff === 'after-price-write') {
+        await writeFile(path.join(f.dataDir, 'codex-usage-rates.json'), JSON.stringify({ ...priceSheet,
+          routes: [{ ...priceRow, provider: model.id, model: model.model }] }));
+        const update = ExecutionReceipt.prototype.update;
+        t.mock.method(ExecutionReceipt.prototype, 'update', function(fields) {
+          update.call(this, fields);
+          if (fields.usageRate && !retry) t.mock.timers.tick(1000);
+        });
+      }
       const accepted = cutoff === 'after-acceptance';
       const paired = new PairedRuntimes(f.company, f.dataDir, { ownedProcess: async (spec, options) => {
         if (!retry && cutoff === 'before-start') t.mock.timers.tick(1000);
@@ -111,6 +130,7 @@ test('full usage summaries cover retained attempts independently of page, route 
   const aggregate = await summary(f, { goalId: f.goal.id, limit: 1 });
   const amount = (33n * BigInt(huge)).toString();
   assert.deepEqual(aggregate.coverage, { reported: 34, pending: 1, unknown: 1, 'not-executed': 1 });
+  assert.deepEqual(aggregate.estimatedCost, { currency: 'USD', estimated: 0, unknown: 35, subtotalPicoUsd: null });
   assert.deepEqual(aggregate.summary.totalTokens, { reported: 34, subtotal: amount });
   assert.deepEqual(aggregate.summary.inputTokens, { reported: 0, subtotal: null });
   assert.deepEqual(aggregate.summary.cachedInputTokens, { reported: 34, subtotal: '0' });
@@ -324,6 +344,63 @@ test('owner usage pages distinguish an observed zero, unknown historical data an
   assert.equal(f.company.snapshot().attempts.find(row => row.id === accepted.id).meteredUsage, undefined);
 });
 
+test('usage rates require one exact current Codex route and recover with the confirmed receipt', async t => {
+  const f = await fixture(t), task = f.task(), prices = path.join(f.dataDir, 'codex-usage-rates.json');
+  const ref = executionIdentity({ id: priceRow.provider, model: priceRow.model, runtime: 'codex-app-server' },
+    { attemptId: 'priced-attempt', contextKey: 'priced-context', generation: task.generation, kind: task.kind });
+  const route = { threadId: 'verified-thread', model: priceRow.model, modelProvider: priceRow.modelProvider, serviceTier: null };
+  const attempt = { id: ref.attemptId, kind: ref.kind, taskGeneration: ref.generation, contextKey: ref.contextKey,
+    execution: ref, model: ref.model, provider: ref.provider, taskId: task.id, goalId: task.goalId, status: 'failed' };
+  const get = (identity = ref, served = route) => captureCodexUsageRate(f.dataDir, identity, served);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(priceSheet.effectiveFrom) });
+  assert.equal(get(), null);
+  for (const changes of [{ source: '' }, { version: '' }, { effectiveFrom: '2026-01-02T00:00:00Z' }, { expiresAt: priceSheet.effectiveFrom },
+    { routes: [priceRow, priceRow] }, { routes: [{ ...priceRow, cachedInputMicros: null }] }]) {
+    await writeFile(prices, JSON.stringify({ ...priceSheet, ...changes }));
+    assert.equal(get(), null, JSON.stringify(changes));
+  }
+  const huge = Number.MAX_SAFE_INTEGER;
+  await writeFile(prices, JSON.stringify({ ...priceSheet, routes: [{ ...priceRow, uncachedInputMicros: String(huge) }] }));
+  for (const field of ['model', 'modelProvider', 'serviceTier']) {
+    for (const value of [undefined, 'other']) assert.equal(get(ref, { ...route, [field]: value }), null);
+  }
+  assert.equal(get({ ...ref, provider: 'paired:other' }), null);
+  assert.equal(get({ ...ref, runtime: 'runner' }), null);
+  assert.equal(get({ ...ref, kind: 'chat' }), null);
+  const prepared = get();
+  assert.equal(prepared.version, 'v1');
+  const receipt = new ExecutionReceipt(f.dataDir, ref);
+  receipt.update({ usageRate: prepared });
+  receipt.recordTurnSubmission(Date.now(), Date.now());
+  const original = { source: 'codex-app-server', threadId: route.threadId, turnId: 'turn-one', servedModel: route.model, modelProvider: route.modelProvider,
+    counts: { inputTokens: huge - 2, cachedInputTokens: 1, cacheWriteInputTokens: 3, outputTokens: 2, reasoningOutputTokens: 2, totalTokens: huge } };
+  receipt.finish(null, Object.assign(new Error('failed after usage'), { meteredUsage: original }));
+  t.mock.timers.setTime(Date.parse(priceSheet.expiresAt));
+  await writeFile(prices, '{}');
+  const fact = readExecution(f.dataDir, attempt);
+  const snapshot = fact.usageRate;
+  const saved = withAttemptUsage(attempt, fact);
+  assert.equal(saved.meteredUsage.estimate.amountPicoUsd, (BigInt(huge - 3) * BigInt(huge) + 11n).toString());
+  assert.equal(withAttemptUsage(saved, { ...fact, usageRate: null }), saved);
+  const cost = (rate, usage) => withAttemptUsage(attempt, { ...fact, usageRate: rate, meteredUsage: usage }).meteredUsage.estimate;
+  assert.equal(cost(undefined, fact.meteredUsage), undefined);
+  assert.equal(cost(prepared, fact.meteredUsage), undefined);
+  for (const changes of [{ runKey: 'other' }, { threadId: 'another' }, { modelProvider: 'other-channel' }, { capturedAt: priceSheet.expiresAt },
+    { requestStartedAt: '2025-12-31T23:59:59Z' }, { requestSubmittedAt: '2025-12-31T23:59:59Z' }])
+    assert.equal(cost({ ...snapshot, ...changes }, fact.meteredUsage), undefined);
+  assert.equal(cost(snapshot, { ...fact.meteredUsage, modelRerouted: true }), undefined);
+  for (const counts of [{ cachedInputTokens: null }, { totalTokens: 27 }, { reasoningOutputTokens: 10 }, { cacheWriteInputTokens: huge }]) {
+    assert.equal(cost(snapshot, { ...fact.meteredUsage, counts: { ...original.counts, ...counts } }), undefined);
+  }
+  const zero = cost(snapshot, { ...fact.meteredUsage, counts: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 } });
+  assert.equal(zero.amountPicoUsd, '0');
+  f.store.put('attempts', saved);
+  const priced = await summary(f, { taskId: task.id });
+  assert.equal(priced.estimatedCost.subtotalPicoUsd, saved.meteredUsage.estimate.amountPicoUsd);
+  f.store.put('attempts', { ...saved, meteredUsage: { ...saved.meteredUsage, estimate: zero } });
+  assert.deepEqual((await view(f, { taskId: task.id })).estimatedCost, { currency: 'USD', estimated: 1, unknown: 0, subtotalPicoUsd: '0' });
+});
+
 test('a model-authored output cannot report usage through the business result', async t => {
   const f = await fixture(t, async input => ({ ...await defaultSimulation(input), meteredUsage: { source: 'codex-app-server', counts: { totalTokens: 1000 } } }));
   const task = f.task();
@@ -334,19 +411,136 @@ test('a model-authored output cannot report usage through the business result', 
   assert.deepEqual(report.summary.totalTokens, { reported: 0, subtotal: null });
 });
 
+test('failed Codex price snapshot write leaves an undispatched receipt', { skip: process.platform !== 'win32' }, async t => {
+  const f = await fixture(t), calls = path.join(f.root, 'never-called.jsonl');
+  const model = { id: priceRow.provider, model: priceRow.model, name: 'Write failure fixture', runtime: 'codex-app-server',
+    command: process.execPath, args: [runner, 'codex-app-server', calls, 'usage'], persistent: false };
+  f.store.put('externalModels', model);
+  await writeFile(path.join(f.dataDir, 'codex-usage-rates.json'), JSON.stringify(priceSheet));
+  const update = ExecutionReceipt.prototype.update;
+  t.mock.method(ExecutionReceipt.prototype, 'update', function(fields) {
+    if (fields.usageRate) throw new Error('fixture write failed');
+    update.call(this, fields);
+  });
+  const paired = new PairedRuntimes(f.company, f.dataDir);
+  const input = { kind: 'work', mode: 'task', cwd: f.source, contextKey: 'fixture', attemptId: 'priced-write-failure', generation: 1,
+    prompt: 'Offline fixture', onAccepted: () => assert.fail('No turn may be accepted') };
+  const ref = paired.execution(model.id, input);
+  await assert.rejects(paired.run(model.id, input));
+  const fact = readExecution(f.dataDir, { id: input.attemptId, taskGeneration: 1, contextKey: input.contextKey, kind: input.kind,
+    provider: model.id, model: model.model, execution: ref });
+  assert.equal(fact.cleanupConfirmed, true);
+  assert.equal(fact.undispatchedRunKey, ref.runKey);
+  assert.equal(fact.meteredUsage, undefined);
+  await assert.rejects(readFile(calls), { code: 'ENOENT' });
+});
+
+for (const [name, prepareDelay, writeDelay, priced] of [
+  ['before expiry', 999, 0, true], ['exact expiry', 1000, 0, false],
+  ['after expiry', 1001, 0, false], ['crossing expiry in the write', 999, 1, false],
+]) test(`Codex uses the submitted turn's rate window: ${name}`, { skip: process.platform !== 'win32' }, async t => {
+  const f = await fixture(t), calls = path.join(f.root, 'rate-window.jsonl');
+  const model = { id: priceRow.provider, model: priceRow.model, runtime: 'codex-app-server', name: 'Window fixture',
+    command: process.execPath, args: [runner, 'codex-app-server', calls, 'usage'], persistent: false };
+  f.store.put('externalModels', model);
+  const start = Date.parse(priceSheet.effectiveFrom), at = ms => new Date(start + ms).toISOString();
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  await writeFile(path.join(f.dataDir, 'codex-usage-rates.json'), JSON.stringify({ ...priceSheet, expiresAt: at(1000) }));
+  const update = ExecutionReceipt.prototype.update;
+  t.mock.method(ExecutionReceipt.prototype, 'update', function(fields) {
+    update.call(this, fields);
+    if (fields.usageRate) t.mock.timers.tick(prepareDelay);
+  });
+  const request = JsonRpcLineTransport.prototype.request;
+  t.mock.method(JsonRpcLineTransport.prototype, 'request', function(method, ...args) {
+    if (method === 'turn/start') t.mock.timers.tick(writeDelay);
+    return request.call(this, method, ...args);
+  });
+  const paired = new PairedRuntimes(f.company, f.dataDir);
+  const adapter = new DshAdapter({ get: () => null, subagents: { providers: new Map() } }, f.company, f.dataDir, { paired });
+  f.engine.adapter = { start: input => adapter.start(input), reconcile: old => adapter.reconcile(old) };
+  const task = f.task();
+  await f.start();
+  await until(() => f.store.require('tasks', task.id).status === 'succeeded' && !f.engine.live.size);
+  const rows = await view(f, { taskId: task.id });
+  assert.equal(rows.summary.totalTokens.subtotal, '25');
+  assert.deepEqual(rows.estimatedCost, { currency: 'USD', estimated: Number(priced), unknown: Number(!priced), subtotalPicoUsd: priced ? '65' : null });
+  assert.equal((await readFile(calls, 'utf8')).trim().split('\n').length, 1);
+  const restored = new Store(f.store.filename);
+  try {
+    const saved = restored.require('attempts', rows.attempts[0].id);
+    const fact = readExecution(f.dataDir, saved);
+    assert.equal(fact.usageRate.capturedAt, at(0));
+    assert.equal(fact.usageRate.requestStartedAt, at(prepareDelay));
+    assert.equal(fact.usageRate.requestSubmittedAt, at(prepareDelay + writeDelay));
+    await writeFile(path.join(f.dataDir, 'codex-usage-rates.json'), '{}');
+    const replay = withAttemptUsage({ ...saved, meteredUsage: undefined }, fact);
+    assert.deepEqual(replay.meteredUsage, saved.meteredUsage);
+    assert.equal(withAttemptUsage(replay, fact), replay);
+  } finally { restored.close(); }
+});
+
+for (const behavior of ['silent', 'reroute-no-usage', 'usage-reroute']) test(`paired Codex keeps ${behavior} evidence on disk and in owner usage`, { skip: process.platform !== 'win32' }, async t => {
+  const f = await fixture(t), calls = path.join(f.root, 'rerouted-calls.jsonl');
+  const model = { id: priceRow.provider, model: priceRow.model, name: 'Reroute fixture', runtime: 'codex-app-server',
+    command: process.execPath, args: [runner, 'codex-app-server', calls, behavior], reasoningEffort: 'high', persistent: false };
+  f.store.put('externalModels', model);
+  if (behavior === 'usage-reroute') await writeFile(path.join(f.dataDir, 'codex-usage-rates.json'), JSON.stringify(priceSheet));
+  const paired = new PairedRuntimes(f.company, f.dataDir);
+  const adapter = new DshAdapter({ get: () => null, subagents: { providers: new Map() } }, f.company, f.dataDir, { paired });
+  f.engine.adapter = { start: input => adapter.start(input), reconcile: attempt => adapter.reconcile(attempt) };
+  const task = f.task();
+  await f.start();
+  await until(() => f.store.require('tasks', task.id).status === 'succeeded' && !f.engine.live.size);
+  const [attempt] = f.store.list('attempts').filter(row => row.taskId === task.id);
+  const rows = await view(f, { taskId: task.id });
+  const rerouted = behavior.includes('reroute');
+  assert.equal(rows.attempts[0].model, rerouted ? null : model.model);
+  assert.equal(rows.attempts[0].costEstimate, null);
+  assert.equal(rows.attempts[0].state, behavior === 'usage-reroute' ? 'reported' : 'unknown');
+  assert.equal(rows.summary.totalTokens.subtotal, behavior === 'usage-reroute' ? '25' : null);
+  assert.deepEqual(rows.estimatedCost, { currency: 'USD', estimated: 0, unknown: 1, subtotalPicoUsd: null });
+  await f.engine.stop();
+  const restored = new Store(f.store.filename), company = new Company(restored);
+  const restart = new Engine(company, { reconcile: old => readExecution(f.dataDir, old), start: () => assert.fail('Recovery must not launch a turn') },
+    new WorkspaceManager(f.dataDir, company));
+  try {
+    const current = restored.require('attempts', attempt.id);
+    const fact = readExecution(f.dataDir, current);
+    if (rerouted) assert.deepEqual(fact.reroutedTurn, { runKey: attempt.execution.runKey, threadId: 'fixture-thread', turnId: 'fixture-turn', status: 'confirmed' });
+    else assert.equal(fact.reroutedTurn, undefined);
+    // Model the interruption between durable terminal receipt and attempt accounting.
+    restored.put('attempts', { ...current, meteredUsage: undefined, reroutedTurn: undefined, cleanupPending: true });
+    await restart.start();
+    const replay = restored.require('attempts', attempt.id);
+    assert.equal(replay.cleanupPending, false);
+    assert.deepEqual(replay.reroutedTurn, fact.reroutedTurn);
+    assert.equal(withAttemptUsage(replay, fact), replay);
+    const [group] = (await summary({ ...f, company }, { taskId: task.id })).groups;
+    assert.equal(group.provider, model.id);
+    assert.equal(group.model, rerouted ? null : model.model);
+    assert.equal(group.llmProvider, null);
+    assert.deepEqual(group.estimatedCost, rows.estimatedCost);
+  } finally { await restart.stop(); restored.close(); }
+  assert.equal((await readFile(calls, 'utf8')).trim().split('\n').length, 1);
+});
+
 test('a failed paired Codex turn and its successful retry record independent real fixture increments', { skip: process.platform !== 'win32' }, async t => {
   const f = await fixture(t);
   const calls = path.join(f.root, 'metered-calls.jsonl');
   const model = { id: 'paired:metering-fixture', model: 'protocol-fixture', runtime: 'codex-app-server', reasoningEffort: 'high',
     persistent: false, command: process.execPath, args: [runner, 'codex-app-server', calls, 'usage-first-failure'], name: 'Protocol fixture' };
   f.store.transaction(() => f.store.put('externalModels', model));
+  const prices = path.join(f.dataDir, 'codex-usage-rates.json');
+  await writeFile(prices, JSON.stringify(priceSheet));
   const paired = new PairedRuntimes(f.company, f.dataDir);
   const adapter = new DshAdapter({ get: () => null, subagents: { providers: new Map() } }, f.company, f.dataDir, { paired });
   const failures = [];
   f.engine.adapter = { reconcile: attempt => adapter.reconcile(attempt), start: async input => {
     const activation = await adapter.start(input);
-    activation.result = activation.result.catch(error => {
+    activation.result = activation.result.catch(async error => {
       failures.push([error.message, error.cause?.message, error.cause?.cause?.message]);
+      await writeFile(prices, JSON.stringify({ ...priceSheet, version: 'v2', routes: [{ ...priceRow, uncachedInputMicros: '8' }] }));
       throw error;
     });
     return activation;
@@ -369,5 +563,15 @@ test('a failed paired Codex turn and its successful retry record independent rea
   assert.deepEqual(report.summary.totalTokens, { reported: 2, subtotal: '50' });
   assert.equal(report.attempts[0].usage.counts.cachedInputTokens, 10);
   assert.equal(report.attempts[0].usage.counts.reasoningOutputTokens, 5);
+  assert.deepEqual(report.attempts.map(({ costEstimate: e }) => [e.rate.version, e.amountPicoUsd]), [['v2', '115'], ['v1', '65']]);
+  assert.notEqual(report.attempts[0].costEstimate.rate.fingerprint, report.attempts[1].costEstimate.rate.fingerprint);
+  assert.deepEqual(report.estimatedCost, { currency: 'USD', estimated: 2, unknown: 0, subtotalPicoUsd: '180' });
+  const latest = await summary(f, { goalId: f.goal.id, groupBy: 'date', attemptBefore: Number.MAX_SAFE_INTEGER });
+  assert.deepEqual(latest.groups[0].estimatedCost, report.estimatedCost);
+  assert.deepEqual(latest.attemptPage.attempts, report.attempts);
+  const routes = await summary(f, { taskId: task.id });
+  assert.equal(routes.groups[0].llmProvider, 'fixture-channel');
+  assert.deepEqual(routes.groups[0].estimatedCost, report.estimatedCost);
+  assert.equal(f.store.list('goalCostAttempts').length, 0);
   assert.equal((await readFile(calls, 'utf8')).trim().split('\n').length, 2);
 });

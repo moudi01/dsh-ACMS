@@ -2,7 +2,7 @@ import { assert } from './util.js';
 
 const taskAttemptPageSize = 30;
 
-export const attemptForOwner = ({ meteredUsage, ...attempt }) => attempt;
+export const attemptForOwner = ({ meteredUsage, reroutedTurn, ...attempt }) => attempt;
 
 export function attemptForPanel(attempt) {
   const { id, revision, taskId, goalId, agentId, status, startedAt, elapsedMs, cleanupPending, cleanupUncertain,

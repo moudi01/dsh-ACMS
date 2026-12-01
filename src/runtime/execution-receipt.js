@@ -37,12 +37,21 @@ export function receiptPaths(dataDir, ref) {
 export const unknownExecution = (reason, code = 'RECOVERY_UNKNOWN') => ({ status: 'unknown', code, reason, actions: ['refresh-receipt', 'inspect-execution'] });
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
 
+export function normalizedReroutedTurn(ref, value) {
+  if (ref?.runtime !== 'codex-app-server' || value?.runKey !== ref.runKey || !['confirmed', 'uncertain'].includes(value.status) ||
+      ![value.threadId, value.turnId].every(id => typeof id === 'string' && id.length > 0 && id.length <= 256)) return null;
+  return { runKey: ref.runKey, threadId: value.threadId, turnId: value.turnId, status: value.status };
+}
+
 export function normalizedReceiptUsage(ref, value) {
   if (ref?.runtime !== 'codex-app-server' || ['chat', 'probe'].includes(ref.kind) || value?.source !== 'codex-app-server' ||
     value.runKey !== ref.runKey || ![value.threadId, value.turnId].every(id => typeof id === 'string' && id.length > 0 && id.length <= 256)) return null;
   const counts = codexTokenCounts(value.counts);
   if (counts.totalTokens === null) return null;
-  return { source: value.source, runKey: ref.runKey, threadId: value.threadId, turnId: value.turnId, counts };
+  const matchedChannel = value.servedModel === ref.model && typeof value.modelProvider === 'string' && value.modelProvider.length > 0 &&
+    value.modelProvider.length <= 200 && value.modelProvider === value.modelProvider.trim() && !/[\u0000-\u001f\u007f]/.test(value.modelProvider);
+  return { source: value.source, runKey: ref.runKey, threadId: value.threadId, turnId: value.turnId, counts,
+    ...(value.modelRerouted === true ? { modelRerouted: true } : matchedChannel ? { servedModel: ref.model, modelProvider: value.modelProvider } : {}) };
 }
 
 export class ExecutionReceipt {
@@ -63,6 +72,12 @@ export class ExecutionReceipt {
   update(fields) {
     this.value = { ...this.value, ...fields, updatedAt: new Date().toISOString() };
     atomicJson(this.paths.file, this.value);
+  }
+  recordTurnSubmission(started, submitted) {
+    // No disk write between the final dispatch guard and submitting the request.
+    // The next receipt publication, at latest finish(), includes this observed window.
+    if (this.value.usageRate) this.value.usageRate = { ...this.value.usageRate,
+      requestStartedAt: new Date(started).toISOString(), requestSubmittedAt: new Date(submitted).toISOString() };
   }
   finish(response, error, { requestNotSent = false } = {}) {
     if (error?.cleanupUncertain) {
@@ -128,9 +143,11 @@ export function readExecution(dataDir, attempt) {
       return { ...unknownExecution(value.reason ?? (locked ? '执行锁仍存在；运行状态和进程树退出尚未确认' : '未收到已结束且清理完成的回执'), 'RECOVERY_PENDING'), ...progress };
     }
     if (!Number.isFinite(Date.parse(value.finishedAt))) return unknownExecution('结束回执缺少有效完成时间', 'RECOVERY_CORRUPT');
-    if (value.requestNotSent === true && (value.status !== 'stopped' || value.meteredUsage != null)) return unknownExecution('未派发回执含有冲突的执行证据', 'RECOVERY_CORRUPT');
+    if (value.requestNotSent === true && (value.status !== 'stopped' || value.meteredUsage != null || value.reroutedTurn != null)) return unknownExecution('未派发回执含有冲突的执行证据', 'RECOVERY_CORRUPT');
     const usage = normalizedReceiptUsage(ref, value.meteredUsage);
-    const evidence = usage ? { meteredUsage: usage } : {};
+    const reroutedTurn = normalizedReroutedTurn(ref, value.reroutedTurn);
+    const evidence = { ...(usage ? { meteredUsage: usage, ...(value.usageRate ? { usageRate: value.usageRate } : {}) } : {}),
+      ...(reroutedTurn ? { reroutedTurn } : {}) };
     if (value.status === 'completed') {
       const output = value.response?.output;
       const complete = ref.kind === 'probe' ? typeof output === 'string' && output.trim().length > 0 : output && typeof output === 'object' && !Array.isArray(output);
@@ -140,7 +157,7 @@ export function readExecution(dataDir, attempt) {
     }
     if (value.response != null) return unknownExecution('停止回执含有冲突的完成结果', 'RECOVERY_CORRUPT');
     return { status: 'stopped', cleanupConfirmed: true, ...(value.requestNotSent === true ? { undispatchedRunKey: ref.runKey } : {}),
-      ...(usage ? { finishedAt: value.finishedAt, ...evidence } : {}), reason: value.reason, actions: ['retry'] };
+      ...(usage || reroutedTurn ? { finishedAt: value.finishedAt, ...evidence } : {}), reason: value.reason, actions: ['retry'] };
   } catch (error) {
     return unknownExecution(`无法读取可靠执行状态：${error.code ?? error.name}；${error.message}`, error.code === 'ENOENT' ? 'RECOVERY_MISSING' : 'RECOVERY_CORRUPT');
   }

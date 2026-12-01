@@ -99,6 +99,13 @@ async function verifyLiveBudget(browser) {
     store.transaction(() => {
       store.put('tasks', { ...task, status: 'running' });
       store.put('attempts', { id: randomUUID(), goalId: goal.id, taskId: task.id, agentId: task.agentId, kind: task.kind, status: 'running', startedAt: new Date(time - 60000).toISOString() });
+      const completed = { goalId: goal.id, taskId: task.id, kind: task.kind, status: 'completed', startedAt: new Date(time - 120000).toISOString() };
+      store.put('attempts', { ...completed, id: randomUUID() });
+      store.put('attempts', { ...completed, id: randomUUID(), provider: 'paired:fixture', model: 'priced-fixture',
+        meteredUsage: { source: 'codex-app-server', counts: { totalTokens: 1 }, estimate: { currency: 'USD', amountPicoUsd: '1',
+          rate: { source: 'Owner UI fixture', version: 'ui-v1', modelProvider: 'fixture-channel', model: 'priced-fixture', serviceTier: null,
+            uncachedInputMicros: '1', cachedInputMicros: '0', outputMicros: '3', fingerprint: 'b'.repeat(64),
+            effectiveFrom: '2026-01-01T00:00:00Z', expiresAt: '2099-01-01T00:00:00Z', capturedAt: completed.startedAt } } } });
     });
     const cursor = store.cursor();
     let snapshots = 0;
@@ -112,6 +119,14 @@ async function verifyLiveBudget(browser) {
     const minutes = async locator => Number.parseFloat((await locator.textContent()).match(/\d+(?:\.\d+)?(?= 分钟)/)?.[0]);
     await expect(used(budget)).toBeVisible();
     const initialUsage = await minutes(used(budget));
+    const usage = livePage.getByRole('region', { name: '模型执行用量' });
+    await usage.getByRole('button', { name: '查看执行用量' }).click();
+    await expect(usage).toContainText('估算费用小计 US$0.000000000001 · 已估价 1 次 · 金额未知 1 次');
+    const attemptSummary = usage.locator('summary').filter({ hasText: '已报告 · priced-fixture' });
+    await attemptSummary.click();
+    const priced = attemptSummary.locator('..');
+    await expect(priced.getByText(/Owner UI fixture/)).toBeVisible();
+    await expect(priced.getByText(/每百万 token 单价/)).toContainText('缓存读取 US$0.00');
     await livePage.clock.fastForward(120000);
     await expect.poll(() => minutes(used(budget))).toBeGreaterThanOrEqual(initialUsage + 1.9);
 
