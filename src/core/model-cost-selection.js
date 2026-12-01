@@ -26,7 +26,6 @@ export function chooseCostRoute({ baseline, eligible, binding, requirements, con
     candidate.reasoningEffort === previous.reasoningEffort && sameCohort(candidate, baseline) && context.available(candidate));
   const evidence = previous ? { ...defaults, previousAttemptId: previous.attemptId } : defaults;
   if (previous && !retry) return unchanged('retry-route-unavailable', evidence);
-  if (retry && !taskReview) return { candidate: retry, evidence: { ...evidence, reason: 'retry-route' } };
 
   const sheet = context.read();
   const observation = { ...evidence, sourceState: sheet.state, sourceFingerprint: sheet.fingerprint ?? null,
