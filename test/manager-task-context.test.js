@@ -52,15 +52,38 @@ async function managerRun(t, mode) {
       return { ...workspace, collaboration: legacy };
     }
     if (mode === 'changed') f.store.transaction(() => createRow('history-47', { title: 'Changed after the snapshot' }));
+    if (mode === 'parent-edited') f.command('task.edit', { id: 'source-parent',
+      expectedRevision: f.store.require('tasks', 'source-parent').revision,
+      patch: { acceptance: 'New acceptance after workspace preparation' } });
     if (mode === 'tampered') await writeFile(path.join(workspace.path, '.acms', 'context.json'), '{}');
     return workspace;
   };
+  let added;
+  if (['late-change', 'foreign-change'].includes(mode)) {
+    const start = f.adapter.start.bind(f.adapter);
+    f.adapter.start = async input => {
+      await Promise.resolve();
+      if (!added) {
+        const goalId = mode === 'late-change' ? f.goal.id : other.id;
+        added = f.task({ title: 'Task added during adapter setup', goalId });
+        f.command('task.pause', { id: added.id });
+      }
+      f.store.transaction(() => f.store.event('attempt.progress', input.attempt.id, { taskId: base.id }, OWNER));
+      input.assertCurrent();
+      return start(input);
+    };
+  }
   f.engine.kick = () => {};
   await f.start();
   await f.engine.tick();
   await until(() => !f.engine.live.size);
+  if (mode === 'late-change') {
+    assert.equal(f.adapter.calls.length, 0, 'the outdated request stopped before model start');
+    await f.engine.tick();
+    await until(() => !f.engine.live.size);
+  }
   assert.ok(f.store.list('attempts').length, 'manager dispatch reached a terminal attempt');
-  return { f, base, input: f.adapter.calls[0] };
+  return { f, base, added, input: f.adapter.calls[0] };
 }
 
 test('manager coordination reads omitted tasks by verified goal snapshot and retains its current instructions', async t => {
@@ -106,6 +129,47 @@ test('a task changed after snapshot preparation is present in the live manager p
   assert.equal(contract.goalTaskIndex.mode, 'live-full');
   assert.equal(contract.goalTaskIndex.omittedTasks, 0);
   assert.equal(contract.goalTasks.find(row => row.id === 'history-47').title, 'Changed after the snapshot');
+});
+
+test('an owner edit to a coordination ancestor after preparation supplies the new acceptance and generation', async t => {
+  const { f, input } = await managerRun(t, 'parent-edited');
+  const contract = JSON.parse(input.prompt.split('CONTRACT:\n')[1]);
+  const latest = contract.goalTasks.find(row => row.id === 'source-parent');
+  assert.equal(latest.acceptance, 'New acceptance after workspace preparation');
+  assert.equal(latest.taskGeneration, f.store.require('tasks', latest.id).generation);
+  const snapshot = JSON.parse(await readFile(path.join(input.task.workspace.path, contract.goalTaskIndex.path), 'utf8'));
+  assert.notEqual(snapshot.tasks.find(row => row.id === latest.id).acceptance, latest.acceptance);
+  assert.equal(contract.goalTaskIndex.mode, 'live-full');
+  assert.equal(f.adapter.calls.length, 1);
+});
+
+test('a new goal task during adapter setup refreshes once and both attempts retain their exact snapshots', async t => {
+  const { f, base, added } = await managerRun(t, 'late-change');
+  const attempts = f.store.list('attempts').filter(row => row.taskId === base.id);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0].preflightOnly, true);
+  assert.equal(attempts[0].cleanupPending, false);
+  assert.equal(f.adapter.calls.length, 1);
+  assert.equal(f.store.page().entries.filter(row => row.type === 'attempt.manager_context.recheck').length, 1);
+  assert.equal(attempts[0].workspace.path, attempts[1].workspace.path);
+  assert.notEqual(attempts[0].managerContext.path, attempts[1].managerContext.path);
+  for (const [i, attempt] of attempts.entries()) {
+    const index = attempt.managerContext;
+    const text = await readFile(path.join(attempt.workspace.path, index.path), 'utf8');
+    assert.equal(digest(text), index.sha256);
+    const rows = JSON.parse(text).tasks;
+    assert.equal(rows.length, 54 + i);
+    assert.equal(rows.some(row => row.id === added.id), i === 1);
+  }
+});
+
+test('progress and another goal changing during manager dispatch do not repeat preparation', async t => {
+  const { f, base, added, input } = await managerRun(t, 'foreign-change');
+  assert.equal(f.adapter.calls.length, 1);
+  assert.equal(f.store.list('attempts').filter(row => row.taskId === base.id).length, 1);
+  const index = JSON.parse(input.prompt.split('CONTRACT:\n')[1]).goalTaskIndex;
+  const snapshot = JSON.parse(await readFile(path.join(input.task.workspace.path, index.path), 'utf8'));
+  assert.equal(snapshot.tasks.some(row => row.id === added.id), false);
 });
 
 test('a retained snapshot from an old contract yields the full live manager index and current acceptance', async t => {

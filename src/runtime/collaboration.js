@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { assert, digest } from '../core/util.js';
 import { contractVersion, deliveryGeneration, taskContractVersion } from '../core/goal-contract.js';
-import { managerTaskRow } from './manager-task-context.js';
+import { managerTaskFacts } from './manager-task-context.js';
 
 const FORMAT = 'acms.collaboration.v1';
 const HANDOFF = 'acms.task-handoff.v1';
@@ -105,7 +105,9 @@ export function collaborationSnapshot(company, project, goalId, handoff = false,
       if (latest && !recent.includes(latest)) recent.unshift(latest);
       return {
         id: t.id, title: t.title, status: t.status, kind: t.kind, parentId: t.parentId, dependencies: t.dependencies,
-        ...(managerIndex ? { reworks: t.reworks ?? 0, coordinationKey: t.coordinationKey ?? null, origin: t.origin ?? null } : {}),
+        ...(managerIndex ? { reworks: t.reworks ?? 0, coordinationKey: t.coordinationKey ?? null, origin: t.origin ?? null,
+          taskGeneration: t.generation, goalContractVersion: taskContractVersion(t), coordinationOf: t.coordinationOf ?? null,
+          reviewTaskId: t.reviewTaskId ?? null } : {}),
         description: t.description, acceptance: t.acceptance, agentId: t.agentId, blocker: t.blocker, feedback: t.feedback, lastAnswer: t.lastAnswer,
         attempts: handoff ? recent.map(attemptEvidence) : recent.map(({id,status,startedAt,finishedAt,summary,handoff})=>({id,status,startedAt,finishedAt,summary,handoff})),
         artifacts: (artifacts.get(t.id) ?? []).map(({id,path,title,hash,bytes,attemptId})=>({id,path,title,hash,bytes,
@@ -239,9 +241,9 @@ export async function syncCollaboration(company, project, task, workspace) {
   const text = compact?.text ?? json(snapshot); const revision = hash(text + notes);
   const folder = await workspaceFolder(workspace, true);
   const hashes = {};
-  if (compact) {
-    const { sha256 } = compact.metadata.history;
-    await publishHandoffHistory(folder, sha256, compact.history);
+  if (compact || managerIndex) {
+    const sha256 = compact?.metadata.history.sha256 ?? hash(text);
+    await publishHandoffHistory(folder, sha256, compact?.history ?? text);
     hashes[historyFilename(sha256)] = sha256;
   }
   const files = new Map([['shared.md', notes], ['README.md', README], ['context.json', text]]);
@@ -252,7 +254,7 @@ export async function syncCollaboration(company, project, task, workspace) {
   }
   return { ...workspace, collaboration: { revision, index: '.acms/context.json', notes: '.acms/shared.md', taskId: task.id, files: hashes,
     ...(managerIndex ? { managerIndex: { goalId: task.goalId, projectId: project.id, goalContractVersion, taskGeneration: task.generation,
-      taskDigest: digest(snapshot.tasks.map(managerTaskRow)) } } : {}),
+      taskDigest: digest(snapshot.tasks.map(managerTaskFacts)) } } : {}),
     ...(compact ? { handoff: compact.metadata } : {}) } };
 }
 
