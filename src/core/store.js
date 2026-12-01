@@ -140,6 +140,10 @@ export class Store {
     return this.db.prepare("SELECT body FROM entities WHERE collection='tasks' AND json_extract(body,'$.goalId')=?")
       .all(goalId).map(({ body }) => JSON.parse(body));
   }
+  pendingInteractions() {
+    return this.db.prepare("SELECT body FROM entities WHERE collection='interactions' AND json_extract(body,'$.status')='pending' ORDER BY rowid")
+      .all().map(({ body }) => JSON.parse(body));
+  }
 
   independentHistory(conversationId, agentId, messageId, limit) {
     const anchor = this.db.prepare("SELECT rowid FROM entities WHERE collection='conversationMessages' AND id=?").get(messageId)?.rowid ?? 0;
