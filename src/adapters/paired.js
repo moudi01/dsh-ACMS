@@ -219,10 +219,10 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
         permissionMode: 'acms-workspace', store, spawn: spec => this.ownedProcess({ ...spec, runMs: this.company.policy().turnTimeoutMs }, { spawn: this.spawn, cleanupMs: this.cleanupMs, signal, beforeStart: beforeDispatch }), env: { ELECTRON_RUN_AS_NODE: '1' },
         disposeGraceMs: 5000, startupTimeoutMs: 60000, turnTimeoutMs: this.company.policy().turnTimeoutMs,
         beforeMissingThreadFallback: prior && beforeDispatch,
+        onUnsettledThread: error => { dispatchError = error; },
         selectTaskText: taskPrompt && (async handshake => {
           const { entryVersion, routeVersion, policyFingerprint, preferencesRevision, chosen } = taskPrompt;
           try {
-            await taskPrompt.verifyMaterials();
             if (entryVersion) assert((await this.inspectEntry(model.id)).entryVersion === entryVersion,
               'ROUTE_PREFLIGHT_STALE', '配对执行入口已变化，需要重新预检');
           } catch (error) { dispatchError = error; throw error; }
@@ -234,7 +234,10 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
         beforeTurn: route => {
           const usageRate = captureCodexUsageRate(this.dataDir, input.execution, route);
           if (usageRate) receipt.update({ usageRate });
-          try { taskPrompt?.assertCurrent(); } catch (error) { dispatchError = error; throw error; }
+          try {
+            taskPrompt?.verifyMaterials();
+            taskPrompt?.assertCurrent();
+          } catch (error) { dispatchError = error; throw error; }
           beforeDispatch();
           input.onDispatch();
         },

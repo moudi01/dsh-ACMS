@@ -2,6 +2,7 @@
 // boundary in the simulation. It never opens a network connection.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import readline from 'node:readline';
 
 const [protocol, log, behavior] = process.argv.slice(2);
@@ -43,18 +44,23 @@ if (protocol === 'runner') {
         return;
       }
       if (req.method === 'thread/start' && history.length) threadId = 'fixture-thread-b';
-      const turns = behavior === 'no-history' ? [] : history.filter(row => row.threadId === threadId)
-        .map(row => ({ id: row.turnId, status: 'completed', items: [{ type: 'userMessage', content: [{ type: 'text', text: row.text, text_elements: [] }] }] }));
+      const turns = ['no-history', 'active-empty'].includes(behavior) ? [] : history.filter(row => row.threadId === threadId)
+        .map(row => ({ id: row.turnId, status: 'completed', itemsView: behavior === 'summary-view' ? 'summary' : 'full',
+          items: [{ type: 'userMessage', content: [{ type: 'text', text: row.text, text_elements: [] }] }] }));
+      const active = { type: 'active', activeFlags: ['waitingOnUserInput'] };
+      const status = req.method === 'thread/resume' && ['active-empty', 'active-completed'].includes(behavior) ? active : { type: 'idle' };
       const last = history.at(-1);
       if (req.method === 'thread/resume' && last) notes('thread/tokenUsage/updated', {
         threadId, turnId: last.turnId, tokenUsage: { total: usage(history.length), last: usage(1) } });
       reply({ model: p.model, modelProvider: 'fixture-channel', cwd, sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
-        approvalPolicy: 'never', reasoningEffort: 'high', serviceTier: null, thread: { id: threadId, ephemeral: false, turns } });
+        approvalPolicy: 'never', reasoningEffort: 'high', serviceTier: null, thread: { id: threadId, ephemeral: false, status, turns } });
+      if (req.method === 'thread/resume' && behavior === 'active-after-resume') notes('thread/status/changed', { threadId, status: active });
     }
     if (req.method === 'turn/start') {
       const history = calls().filter(row => row.method === 'turn/start'), turnId = 'turn-' + (history.length + 1);
       const n = history.filter(row => row.threadId === threadId).length + 1;
-      record({ method: req.method, threadId, turnId, text: p.input[0].text, effort: p.effort });
+      record({ method: req.method, threadId, turnId, text: p.input[0].text, effort: p.effort,
+        indexSha256: createHash('sha256').update(readFileSync(path.join(cwd, '.acms', 'context.json'))).digest('hex') });
       reply({ turn: { id: turnId } });
       notes('turn/started', { threadId, turn: { id: turnId, status: 'inProgress' } });
       notes('thread/tokenUsage/updated', { threadId, turnId, tokenUsage: { total: usage(n), last: usage(1) } });

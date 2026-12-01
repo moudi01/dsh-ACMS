@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DshAdapter } from '../src/adapters/dsh.js';
@@ -14,6 +14,7 @@ import { Engine } from '../src/runtime/engine.js';
 import { WorkspaceManager } from '../src/runtime/workspaces.js';
 import { selectTaskPrompt } from '../src/runtime/codex-task-prompt.js';
 import { prepareTaskPrompt, promptFor } from '../src/runtime/prompt.js';
+import { ThreadStore } from '../packages/codex-runtime/lib/store.js';
 import { fixture, taskWaitDiagnostics, until } from './helpers.js';
 
 const peer = fileURLToPath(new URL('./fixtures/task-continuation-runtime.mjs', import.meta.url));
@@ -23,7 +24,8 @@ const adapterFor = (company, dataDir) => new DshAdapter({ get: () => null, subag
   { paired: new PairedRuntimes(company, dataDir) });
 const readLog = async file => (await readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
 
-for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-contract', 'capability-change', 'legacy-receipt', 'changed-material']) {
+for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-contract', 'capability-change', 'legacy-receipt',
+  'changed-material', 'late-material', 'summary-view', 'active-completed', 'active-empty', 'active-after-resume']) {
   test(`worker resumes after an owner material gate and host restart: ${behavior}`, { skip: process.platform !== 'win32' }, async t => {
     const f = await fixture(t), log = path.join(f.root, 'actual-requests.jsonl');
     const runner = behavior === 'runner';
@@ -51,12 +53,20 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
     assert.ok(first[0].text.includes(acceptance));
     const question = f.store.list('interactions').find(i => i.taskId === task.id && i.kind === 'human');
     f.command('task.pause', { id: task.id });
-    chat.send({ conversationId, requestId: 'new-message', text: newMessage, mode: 'queue' });
+    const latestOwnerMessage = chat.send({ conversationId, requestId: 'new-message', text: newMessage, mode: 'queue' });
     f.command('interaction.answer', { id: question.id, answer: '使用 result.md' });
     assert.equal(f.store.require('tasks', task.id).status, 'paused');
     await f.engine.tick();
     assert.equal((await readLog(log)).filter(r => r.text).length, 1);
     await f.engine.stop();
+    let changeNotice;
+    if (behavior === 'late-material' || behavior.startsWith('active-')) {
+      const sibling = f.task({ agentId: task.agentId });
+      f.command('task.pause', { id: sibling.id });
+      f.command('task.edit', { id: sibling.id, patch: { title: '同一职责内待传达的所有者修改' } });
+      changeNotice = f.store.list('notifications').find(n => n.agentId === task.agentId && n.status === 'pending');
+      assert.ok(changeNotice);
+    }
     if (behavior === 'edited-contract') f.command('task.edit', { id: task.id, patch: { acceptance: acceptance + '新增所有者验收条款。' } });
     if (behavior === 'capability-change') f.store.transaction(() => f.store.put('externalModels', { ...model, reasoningEffort: 'medium' }));
     if (behavior === 'legacy-receipt') f.store.transaction(() => {
@@ -69,15 +79,41 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
     const adapter = adapterFor(company, f.dataDir), workspaces = new WorkspaceManager(f.dataDir, company);
     const engine = new Engine(company, adapter, workspaces, { intervalMs: 20 });
     new Conversations(company, engine, adapter, f.dataDir);
+    let changedAtPublication = false;
+    if (behavior === 'late-material') {
+      const publish = ThreadStore.prototype.publish;
+      t.mock.method(ThreadStore.prototype, 'publish', async function (...args) {
+        await publish.apply(this, args);
+        if (this.summary.resumed && this.summary.status === 'starting' && !changedAtPublication) {
+          changedAtPublication = true;
+          await writeFile(path.join(this.summary.cwd, '.acms', 'context.json'), 'change during thread index publication');
+        }
+      });
+    }
     try {
       await engine.start();
+      if (behavior.startsWith('active-')) {
+        await until(() => store.require('tasks', task.id).status === 'blocked' && !engine.live.size, 45000, diagnostics);
+        await engine.tick();
+        assert.deepEqual((await readLog(log)).map(row => row.method), ['thread/start', 'turn/start', 'thread/resume']);
+        const withheld = store.list('attempts').filter(a => a.taskId === task.id && a.execution).at(-1);
+        assert.equal(withheld.preflightOnly, true);
+        assert.equal(withheld.taskPrompt, undefined);
+        assert.equal(store.require('conversationMessages', latestOwnerMessage.id).status, 'queued');
+        assert.equal(store.require('notifications', changeNotice.id).status, 'pending');
+        const hold = store.list('interactions').find(i => i.taskId === task.id && i.status === 'pending');
+        assert.match(hold.question, /fixture-thread-a/);
+        return;
+      }
       await until(() => store.require('tasks', task.id).status === 'succeeded' && !engine.live.size, 45000, diagnostics);
       const logRows = await readLog(log), sent = logRows.filter(r => r.text);
       assert.equal(sent.length, 2);
       const [one, two] = sent;
       const executions = store.list('attempts').filter(a => a.taskId === task.id && a.execution);
       const unsubmitted = executions.filter(a => a.preflightOnly);
-      assert.equal(unsubmitted.length, behavior === 'changed-material' ? 1 : 0);
+      const materialChanged = behavior === 'changed-material' || behavior === 'late-material';
+      assert.equal(changedAtPublication, behavior === 'late-material');
+      assert.equal(unsubmitted.length, materialChanged ? 1 : 0);
       for (const a of unsubmitted) {
         assert.equal(a.taskPrompt, undefined);
         assert.equal(a.meteredUsage, undefined);
@@ -96,6 +132,9 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
         assert.deepEqual(sent.map(row => row.effort), ['high', behavior === 'capability-change' ? 'medium' : 'high']);
         assert.equal(attempts[1].taskPrompt.utf8Bytes, bytes[1]);
         assert.equal(attempts[1].taskPrompt.sha256, digest(two.text));
+        assert.equal(attempts[1].taskPrompt.evidence.indexSha256, two.indexSha256);
+        assert.equal(store.require('conversationMessages', latestOwnerMessage.id).attemptId, attempts[1].id);
+        if (changeNotice) assert.equal(store.require('notifications', changeNotice.id).attemptId, attempts[1].id);
         if (behavior !== 'legacy-receipt') {
           assert.equal(attempts[0].taskPrompt.mode, 'full');
           assert.equal(attempts[0].taskPrompt.utf8Bytes, bytes[0]);
@@ -104,7 +143,7 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
         assert.equal(attempts[1].taskPrompt.mode, behavior === 'retained' ? 'delta' : 'full');
         const openings = ['thread/start', behavior === 'edited-contract' ? 'thread/start' : 'thread/resume'];
         if (behavior === 'missing') openings.push('thread/start');
-        if (behavior === 'changed-material') openings.push('thread/resume');
+        if (materialChanged) openings.push('thread/resume');
         assert.deepEqual(logRows.filter(r => !r.text).map(r => r.method), openings);
         if (behavior === 'retained') {
           const delta = JSON.parse(two.text.split('\nCONTINUATION:\n')[1]);
@@ -143,7 +182,7 @@ test('each omitted owner message remains bound to its confirmed turn across succ
   const model = 'selected', full = 'current full contract', first = { id: 'a', text: oldMessage }, second = { id: 'b', text: newMessage };
   const candidate = { fingerprint: digest('contract/v1'), state: { attemptId: 'a', evidence: {}, goalContractVersion: 1 }, ownerConversation: [first] };
   const caps = { cwd: 'workspace', entryVersion: 'entry1', routeVersion: 'route1' };
-  const handshake = { model, modelProvider: 'channel', threadId: 'thread', durable: true, cwd: caps.cwd, approvalPolicy: 'never',
+  const handshake = { model, modelProvider: 'channel', threadId: 'thread', durable: true, threadStatus: 'idle', cwd: caps.cwd, approvalPolicy: 'never',
     sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false }, resumed: false, turns: [] };
   const execution = i => ({ model, runKey: 'run-' + i, attemptId: 'attempt-' + i });
   const turn = (id, text) => ({ id, status: 'completed', items: [{ type: 'userMessage', content: [{ type: 'text', text }] }] });
@@ -165,6 +204,8 @@ test('each omitted owner message remains bound to its confirmed turn across succ
     select(nextProof, [corrupt, t2]), select(nextProof, [turn('t1', 'different bytes'), t2]),
     select(nextProof, [{ ...t1, items: [] }, t2]), select(nextProof, [t1, t2], { resumed: false }),
     select(nextProof, [t1, t2], { threadId: 'foreign' }), select(nextProof, [t1, t2], { modelProvider: 'new-channel' }),
+    select(nextProof, [t1, t2], { threadStatus: undefined }), select(nextProof, [{ ...t1, itemsView: 'notLoaded' }, t2]),
+    select(thirdProof, [t1, { ...t2, itemsView: 'summary' }, t3]),
     select(nextProof, [t1, t2], { approvalPolicy: 'on-request' }), select(nextProof, [t1, t2], { model: 'new-model' }),
     select(nextProof, [t1, t2], { sandbox: { ...handshake.sandbox, writableRoots: ['foreign'] } }),
     select(nextProof, [t1, t2], {}, { ...updated, fingerprint: digest('new-grants') }),

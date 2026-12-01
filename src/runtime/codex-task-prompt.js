@@ -26,7 +26,10 @@ function retainedPrompts(turns, baseId) {
   const retained = new Map();
   if (start < 0) return retained;
   for (const turn of recent.slice(start)) {
-    if (!turn?.id || !Array.isArray(turn.items) || retained.has(turn.id) || !['completed', 'interrupted', 'failed'].includes(turn.status) ||
+    // v2's JSON schema defaults an omitted itemsView to full. Summary and
+    // notLoaded explicitly omit items, including possible context compaction.
+    if (!turn?.id || (turn.itemsView !== undefined && turn.itemsView !== 'full') ||
+        !Array.isArray(turn.items) || retained.has(turn.id) || !['completed', 'interrupted', 'failed'].includes(turn.status) ||
         turn.items.some(item => item?.type === 'contextCompaction')) return new Map();
     const users = turn.items.filter(item => item?.type === 'userMessage');
     const content = users.length === 1 && users[0]?.content;
@@ -47,7 +50,7 @@ export function selectTaskPrompt(full, candidate, previous, execution, capabilit
     handshake.serviceTier, handshake.reasoningEffort]) : null;
   const reference = r => ({ runKey: r.runKey, turnId: r.turnId, sha256: r.sha256 });
   const baseline = previous?.mode === 'full' ? reference(previous) : previous?.baseline;
-  const retained = resumed && baseline && previous.threadId === threadId && previous.fingerprint === candidate.fingerprint &&
+  const retained = resumed && handshake.threadStatus === 'idle' && baseline && previous.threadId === threadId && previous.fingerprint === candidate.fingerprint &&
     authority && previous.authority === authority && Array.isArray(turns) && turns.at(-1)?.id === previous.turnId ? retainedPrompts(turns, baseline.turnId) : new Map();
   // Detect an omitted or foreign intermediate turn as well as a changed base.
   let chain = null;

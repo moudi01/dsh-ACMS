@@ -256,10 +256,10 @@ var CodexAppServerWire = class {
     if (thread.ephemeral === true) throw new Error("codex-runtime: server returned an ephemeral thread");
     if (previous && id !== previous) throw new Error("codex-runtime: resume returned a different thread id");
     if (!previous && storedThreadId === id) throw new Error("codex-runtime: replacement reused the missing thread id");
-    if (previous && this.options.selectTaskText && Array.isArray(thread.turns) && thread.turns.some(turn => turn?.status === 'inProgress')) {
-      throw new Error("codex-runtime: resumed task thread still has an active turn");
-    }
     this.threadId = id;
+    this.resumedTask = Boolean(previous && this.options.selectTaskText);
+    this.taskThreadStatus = thread.status;
+    if (this.resumedTask) this.assertTaskThreadIdle(Array.isArray(thread.turns) && thread.turns.some(turn => turn?.status === 'inProgress'));
     this.threadRoute = { threadId: id, model: response.model, modelProvider: response.modelProvider, serviceTier: response.serviceTier };
     this.usage.open(id, Boolean(previous));
     for (const notification of this.earlyThreadNotifications.splice(0)) {
@@ -269,12 +269,20 @@ var CodexAppServerWire = class {
       this.handleNotification(notification.method, notification.params);
     }
     if (this.options.selectTaskText) this.selectedTaskText = await this.options.selectTaskText({
-      ...this.threadRoute, resumed: Boolean(previous), durable: thread.ephemeral === false, turns: thread.turns,
+      ...this.threadRoute, resumed: Boolean(previous), durable: thread.ephemeral === false, threadStatus: thread.status?.type, turns: thread.turns,
       cwd: response.cwd, approvalPolicy: response.approvalPolicy, sandbox: response.sandbox, reasoningEffort: response.reasoningEffort,
     });
     this.store.update({ threadId: id, model: response.model ?? this.model, cwd, resumed: Boolean(previous) });
     await this.store.publish(signal);
     this.store.record("provider/threadReady", { threadId: id, resumed: Boolean(previous) });
+  }
+
+  assertTaskThreadIdle(activeTurn = false) {
+    if (!activeTurn && (this.taskThreadStatus === undefined || this.taskThreadStatus?.type === 'idle')) return;
+    const error = Object.assign(new Error("codex-runtime: resumed task thread is not idle or has an active turn"),
+      { code: 'CODEX_THREAD_UNSETTLED', threadId: this.threadId });
+    this.options.onUnsettledThread?.(error);
+    throw error;
   }
 	/**
 	* Submit the one text-only task and wait for this thread/turn's authoritative
@@ -297,6 +305,7 @@ var CodexAppServerWire = class {
 					text_elements: []
 				}))
 			};
+			if (this.resumedTask) this.assertTaskThreadIdle();
 			this.options.beforeTurn?.(this.threadRoute);
 			this.usage.begin();
 			const writeStarted = Date.now();
@@ -551,6 +560,9 @@ var CodexAppServerWire = class {
 		}
 	}
 	handleNotification(method, params, order) {
+    if (method === 'thread/status/changed' && this.resumedTask && !this.usage.started && params.threadId === this.threadId) {
+      this.taskThreadStatus = params.status ?? null;
+    }
 		if (method === 'model/rerouted' && this.turnCompleted && !this.terminalObserved && params?.threadId === this.threadId) {
 			if (this.turnId === undefined && this.earlyRerouteCount++ < 64) this.earlyTurnNotifications.push({ method, params });
 			else if (!this.turnId || !params.turnId) this.markModelRerouted('uncertain');
