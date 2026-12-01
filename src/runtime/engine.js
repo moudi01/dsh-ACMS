@@ -129,10 +129,10 @@ export class Engine {
       }
       // Account for the execution whether or not its business result can still
       // be applied. Keep the usage once on the attempt, not in recovery events.
-      if (fact.meteredUsage || fact.undispatchedRunKey) {
+      if (fact.meteredUsage || fact.undispatchedRunKey || fact.reroutedTurn) {
         const accounted = withAttemptUsage(previous, fact);
         if (accounted !== previous) previous = this.store.transaction(() => this.store.put('attempts', accounted));
-        const { meteredUsage, usageRate, ...recovery } = fact;
+        const { meteredUsage, usageRate, reroutedTurn, ...recovery } = fact;
         fact = recovery;
       }
       if (previous.reviewResultRejected) {

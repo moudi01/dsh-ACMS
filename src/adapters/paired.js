@@ -122,12 +122,7 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
     let response, failure, dispatchStarted = false;
     try {
       receipt.update({ status: 'running' });
-      const onDispatch = route => {
-        const usageRate = captureCodexUsageRate(this.dataDir, ref, route);
-        if (usageRate) receipt.update({ usageRate });
-        dispatchStarted = true;
-      };
-      response = await this.runRunner(modelId, { ...input, execution: ref, onDispatch }, signal);
+      response = await this.runRunner(modelId, { ...input, execution: ref, onDispatch: () => { dispatchStarted = true; } }, signal, receipt);
       return response;
     } catch (error) { failure = error; throw error; }
     finally {
@@ -141,12 +136,12 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
       }
     }
   }
-  async runRunner(modelId, input, signal) {
+  async runRunner(modelId, input, signal, receipt) {
     signal?.throwIfAborted(); const model = this.store.require('externalModels', modelId); const requestId = randomUUID();
     const held = [...this.running.values()].find(r => r.cleanupUncertain && r.modelId === modelId);
     if (held) throw cleanupError(held.cleanupError || '此执行器仍有未确认清理的执行，需先核对进程容器');
     assert(input.mode !== 'probe' || model.probeSupported !== false, 'PAIRED_PROBE_UNSUPPORTED', `此运行环境暂不支持无工具检测：${model.probeReason}`);
-    if (model.runtime === 'codex-app-server') return this.runCodex(model, input, signal);
+    if (model.runtime === 'codex-app-server') return this.runCodex(model, input, signal, receipt);
     const { beforeDispatch, onDispatch, ...requestInput } = input;
     const request = { ...requestInput, protocol: PROTOCOL, requestId, model: model.model, reasoningEffort: model.reasoningEffort, approvalPolicy: 'never', sandbox: input.mode === 'probe' ? 'read-only' : 'workspace-write', retainContext: input.mode === 'task' && model.persistent && !input.freshContext };
     await fs.mkdir(input.cwd, { recursive: true }); signal?.throwIfAborted();
@@ -195,7 +190,7 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
     return run.handle.steer(text, signal);
   }
   taskMessages(attemptId) { return [...(this.running.get(attemptId)?.messages.values() ?? [])]; }
-  async runCodex(model, input, signal) {
+  async runCodex(model, input, signal, receipt) {
     const { startCodexRun } = await import('../../packages/codex-runtime/lib/index.js');
     signal ??= new AbortController().signal;
     await fs.mkdir(input.cwd, { recursive: true }); signal?.throwIfAborted();
@@ -220,7 +215,15 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
         permissionMode: 'acms-workspace', store, spawn: spec => this.ownedProcess({ ...spec, runMs: this.company.policy().turnTimeoutMs }, { spawn: this.spawn, cleanupMs: this.cleanupMs, signal, beforeStart: beforeDispatch }), env: { ELECTRON_RUN_AS_NODE: '1' },
         disposeGraceMs: 5000, startupTimeoutMs: 60000, turnTimeoutMs: this.company.policy().turnTimeoutMs,
         onAccepted: input.onAccepted,
-        beforeTurn: route => { beforeDispatch(); input.onDispatch(route); },
+        beforeTurn: route => {
+          const usageRate = captureCodexUsageRate(this.dataDir, input.execution, route);
+          if (usageRate) receipt.update({ usageRate });
+          beforeDispatch();
+          input.onDispatch();
+        },
+        onModelRerouted: (threadId, turnId, status) => {
+          if (!['chat', 'probe'].includes(input.kind)) receipt.update({ reroutedTurn: { runKey: input.execution.runKey, threadId, turnId, status } });
+        },
         onNotification: (method, p) => {
           if (method === 'item/agentMessage/delta') { const item = run.messages.get(p.itemId) ?? { id: p.itemId, text: '' }; item.text = (item.text + p.delta).slice(-65536); run.messages.set(item.id, item); }
           if (method === 'item/completed' && p.item?.type === 'agentMessage') run.messages.set(p.item.id, { id: p.item.id, text: (p.item.text ?? '').slice(0,65536) });

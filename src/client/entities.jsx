@@ -254,6 +254,7 @@ function GoalAttemptUsage({ goalId, tasks }) {
       </summary>
         <p>{item.startedAt ? new Date(item.startedAt).toLocaleString('zh-CN') : '时间未知'} · {item.kind ?? '类型未知'} · <code>{item.id}</code></p>
         <p>{item.provider ?? '路由未知'}{item.llmProvider && ` / ${item.llmProvider}`} · 思考深度 {item.reasoningEffort ?? '未知'}</p>
+        {item.reroutedTurn && <p>{item.reroutedTurn.status === 'confirmed' ? '本轮出现模型改派，无法归入单一模型。' : '服务端改派通知的轮次归属不明确。'}</p>}
         {item.costEstimate ? <UsageEstimate estimate={item.costEstimate} /> :
           ['unknown', 'reported'].includes(item.state) && <p>估算费用未知</p>}
         {item.usage && <><p>来源 {item.usage.source}</p><dl className="acms-definition">

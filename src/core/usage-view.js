@@ -3,12 +3,14 @@ import { assert, digest } from './util.js';
 
 function usageAttempt(attempt) {
   const usage = attempt.meteredUsage;
+  const rerouted = !!(attempt.reroutedTurn || usage?.modelRerouted);
   const pending = attempt.cleanupPending || ['preparing', 'running', 'cancelling', 'reconciling'].includes(attempt.status);
   return { id: attempt.id, taskId: attempt.taskId, goalId: attempt.goalId, kind: attempt.kind ?? null,
     status: attempt.status, startedAt: attempt.startedAt ?? null, finishedAt: usage?.finishedAt ?? attempt.finishedAt ?? null,
-    provider: attempt.provider || null, llmProvider: usage?.modelRerouted ? null : usage?.modelProvider || attempt.llmProvider || null,
-    model: usage?.modelRerouted ? null : attempt.model || null,
-    reasoningEffort: attempt.reasoningEffort || null, runtime: attempt.execution?.runtime ?? null,
+    provider: attempt.provider || null, llmProvider: rerouted ? null : usage?.modelProvider || attempt.llmProvider || null,
+    model: rerouted ? null : attempt.model || null,
+    reasoningEffort: rerouted ? null : attempt.reasoningEffort || null, runtime: attempt.execution?.runtime ?? null,
+    ...(attempt.reroutedTurn ? { reroutedTurn: { threadId: attempt.reroutedTurn.threadId, turnId: attempt.reroutedTurn.turnId, status: attempt.reroutedTurn.status } } : {}),
     state: usage ? 'reported' : attempt.preflightOnly ? 'not-executed' : pending ? 'pending' : 'unknown',
     costEstimate: usage?.estimate ?? null,
     usage: usage ? { source: usage.source, threadId: usage.threadId, turnId: usage.turnId, counts: usage.counts } : null };
@@ -88,7 +90,7 @@ function usageGroup(groupBy, attempt, view) {
   // A paired attempt reserves both IDs before its runner accepts the turn.
   // Only a metered receipt or accepted result can attribute that route.
   const paired = view.provider?.startsWith('paired:') || !!attempt.execution;
-  const hasRoute = !attempt.preflightOnly && !!(view.usage || attempt.resultAccepted === true || (!paired && attempt.childId));
+  const hasRoute = !attempt.preflightOnly && !!(view.usage || view.reroutedTurn || attempt.resultAccepted === true || (!paired && attempt.childId));
   const provider = hasRoute && view.provider !== 'auto' ? view.provider : null;
   const route = { provider, llmProvider: hasRoute ? view.llmProvider : null,
     model: hasRoute ? view.model : null, reasoningEffort: hasRoute ? view.reasoningEffort : null };

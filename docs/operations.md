@@ -159,6 +159,8 @@
 
 此格式适用于缓存写入按未缓存输入单价、推理按普通输出单价计费的组合。将输入总量减去缓存读取量后乘以未缓存输入单价，再加上缓存读取量乘以缓存单价，以及输出总量乘以输出单价。缓存写入和推理明细已在相应总量中。只对清理已确认、可归属本轮、输入与输出之和等于报告总量的收据估算。参与计算的字段缺报或矛盾时金额未知。费用小计只含已估价的执行，页面另列金额未知次数。可展开逐次记录核对当时的费率和来源。估算不会更改目标金额上限、预留或实际费用账本。
 
+宿主按线程与轮次保留模型改派通知。即使服务端没有报告 token，恢复后仍将改派轮次的模型列为未知，保留已确认的配对入口。[Codex 模型改派通知](https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/app-server-protocol/schema/typescript/v2/ModelReroutedNotification.ts)
+
 所有者宿主也可读 `GET /api/acms/usage?goalId=<目标 ID>` 或 `GET /api/acms/usage?taskId=<任务 ID>`。默认每页 30 条，可用 `limit` 请求 1 至 100 条，下一页将返回的 `nextBefore` 传给 `before`。汇总按该页受支持的字段分别计算，未知字段的小计为 `null`，明确为零的小计为字符串 `"0"`。
 
 逐次记录的 `costEstimate` 给出费率依据和 `amountPicoUsd`，金额未知时返回 `null`。各范围的 `estimatedCost` 提供已估价次数、终态金额未知次数和 `subtotalPicoUsd`。金额按一万亿分之一美元精确计算，并以十进制整数字符串返回。等待终态及未执行的记录沿用用量覆盖栏的单独计数。

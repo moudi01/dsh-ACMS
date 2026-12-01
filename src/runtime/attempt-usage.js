@@ -1,4 +1,4 @@
-import { normalizedReceiptUsage, validExecution } from './execution-receipt.js';
+import { normalizedReceiptUsage, normalizedReroutedTurn, validExecution } from './execution-receipt.js';
 import { codexUsageEstimate } from './codex-usage-cost.js';
 
 export function withAttemptUsage(attempt, fact) {
@@ -7,8 +7,11 @@ export function withAttemptUsage(attempt, fact) {
   if (!validExecution(ref) || ref.attemptId !== attempt.id || ref.provider !== attempt.provider || ref.model !== attempt.model ||
     ref.contextKey !== attempt.contextKey || ref.generation !== attempt.taskGeneration || ref.kind !== attempt.kind) return attempt;
   if (fact.status === 'stopped' && fact.undispatchedRunKey === ref.runKey && !attempt.preflightOnly) return { ...attempt, preflightOnly: true };
+  if (!Number.isFinite(Date.parse(fact.finishedAt))) return attempt;
+  const reroutedTurn = normalizedReroutedTurn(ref, fact.reroutedTurn);
+  const saved = reroutedTurn && !attempt.reroutedTurn ? { ...attempt, reroutedTurn } : attempt;
   const usage = normalizedReceiptUsage(ref, fact.meteredUsage);
-  if (!usage || !Number.isFinite(Date.parse(fact.finishedAt))) return attempt;
-  const estimate = codexUsageEstimate(ref, usage, fact.usageRate);
-  return { ...attempt, meteredUsage: { ...usage, ...(estimate ? { estimate } : {}), finishedAt: fact.finishedAt } };
+  if (!usage) return saved;
+  const estimate = saved.reroutedTurn ? null : codexUsageEstimate(ref, usage, fact.usageRate);
+  return { ...saved, meteredUsage: { ...usage, ...(estimate ? { estimate } : {}), finishedAt: fact.finishedAt } };
 }

@@ -83,8 +83,9 @@ test('wire rejects a mismatched model before submitting a turn', async t => {
 });
 
 test('rerouting affects pricing only for this turn and retains its reported tokens', async t => {
-  for (const id of [TURN, 'older-turn']) {
-    const h = await harness(t, { onTurn({ server }) {
+  for (const id of [TURN, 'older-turn', null]) {
+    const changes = [];
+    const h = await harness(t, { wire: { onModelRerouted: (...facts) => changes.push(facts) }, onTurn({ server }) {
       server.notify('model/rerouted', { threadId: THREAD, turnId: id, fromModel: 'gpt-6-astra', toModel: 'other' });
       meter(server, { totalTokens: 3 }, { totalTokens: 3 });
       answer(server);
@@ -92,7 +93,8 @@ test('rerouting affects pricing only for this turn and retains its reported toke
     } });
     await h.run();
     assert.equal(h.wire.usage.result().counts.totalTokens, 3);
-    assert.equal(h.wire.usage.result().modelRerouted === true, id === TURN);
+    assert.equal(h.wire.usage.result().modelRerouted === true, id !== 'older-turn');
+    assert.deepEqual(changes, id === 'older-turn' ? [] : [[THREAD, TURN, id === TURN ? 'confirmed' : 'uncertain']]);
   }
 });
 

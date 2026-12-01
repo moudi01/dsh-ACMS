@@ -414,6 +414,7 @@ var CodexAppServerWire = class {
 		if (this.pendingTurnId !== void 0 && this.pendingTurnId !== id) throw new Error("subagent-codex: turn/start response did not match the active turn");
 		this.turnId = id;
 		this.usage.accept(id);
+		if (this.rerouteStatus) this.markModelRerouted(this.rerouteStatus);
 		const pendingDiagnostic = this.pendingDiagnostic;
 		this.pendingDiagnostic = void 0;
 		if (pendingDiagnostic !== void 0) this.recordDiagnostic(pendingDiagnostic.request, pendingDiagnostic.decision, pendingDiagnostic.reason, pendingDiagnostic.order);
@@ -513,10 +514,19 @@ var CodexAppServerWire = class {
 			return Promise.reject(normalized);
 		}
 	}
+	markModelRerouted(status) {
+		this.usage.modelRerouted = true;
+		if (this.rerouteStatus !== 'confirmed') this.rerouteStatus = status;
+		if (this.turnId && this.persistedReroute !== this.rerouteStatus) {
+			this.options.onModelRerouted?.(this.threadId, this.turnId, this.rerouteStatus);
+			this.persistedReroute = this.rerouteStatus;
+		}
+	}
 	handleNotification(method, params, order) {
 		if (method === 'model/rerouted' && this.turnCompleted && !this.terminalObserved && params?.threadId === this.threadId) {
 			if (this.turnId === undefined && this.earlyRerouteCount++ < 64) this.earlyTurnNotifications.push({ method, params });
-			else if (!this.turnId || !params.turnId || params.turnId === this.turnId) this.usage.modelRerouted = true;
+			else if (!this.turnId || !params.turnId) this.markModelRerouted('uncertain');
+			else if (params.turnId === this.turnId) this.markModelRerouted('confirmed');
 			return;
 		}
 		if (method === "thread/tokenUsage/updated") {
