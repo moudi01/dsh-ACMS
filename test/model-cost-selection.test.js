@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
+import { unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { DshAdapter } from '../src/adapters/dsh.js';
@@ -380,74 +380,69 @@ test('changing the local rate file after preflight causes a fresh route before a
   assert.deepEqual(native.probes, []);
 });
 
-test('the same native task retry retains its eligible route and depth after rates change', async t => {
-  const f = await fixture(t);
-  const native = fakeNative(f, { activation: async (_request, next) => {
-    if (next !== 1) return;
-    await saveRates(f, sheet({ first: rate('1', '1'), second: rate('2', '2') }));
-    return { stopReason: 'error', diagnostic: 'Recoverable local fixture failure' };
-  } });
-  await saveRates(f);
-  const task = await ownerCommand(f, 'task.create', { title: 'Retain a selected route', goalId: f.goal.id, costRouting: true });
-  await f.start();
-  await finish(f, task);
-  const attempt = selectedAttempt(f, task);
-  assert.equal(attempt.selection.costComparison.reason, 'retry-route');
-  assert.notEqual(attempt.selection.costComparison.previousAttemptId, attempt.id);
-  assert.deepEqual(native.calls.map(call => call.options), Array.from({ length: 2 },
-    () => ({ provider: channel, model: economy, reasoningEffort: 'medium' })));
-  assert.deepEqual(native.probes, []);
-});
+for (const scope of ['work', 'task-review']) {
+  for (const scenario of ['model removed', 'group removed after preflight', 'file deleted', 'expired', 'repriced']) {
+    test(`${scope} retry checks current equivalence when ${scenario}`, async t => {
+      const f = await fixture(t);
+      const review = scope === 'task-review';
+      const source = await ownerCommand(f, 'task.create', { goalId: f.goal.id, title: 'Document with a retry', costRouting: !review });
+      const firstCall = review ? 2 : 1;
+      let changed = false;
+      const native = fakeNative(f, {
+        beforeDetails: async (_provider, model) => {
+          if (scenario !== 'group removed after preflight' || changed || model !== economy || native.calls.length !== firstCall) return;
+          changed = true;
+          await saveRates(f, sheet({ scope: review ? 'work' : 'task-review' }));
+        },
+        activation: async (_request, next) => {
+          if (next !== firstCall) return;
+          if (scenario === 'model removed') {
+            const updated = sheet({ scope });
+            updated.groups[0].models[1].model = 'other-model';
+            await saveRates(f, updated);
+          }
+          if (scenario === 'file deleted') await unlink(path.join(f.dataDir, modelCostRatesFile));
+          if (scenario === 'expired') await saveRates(f, sheet({ scope, expiresAt: '2020-01-01T00:00:00Z' }));
+          if (scenario === 'repriced') await saveRates(f, sheet({ scope, first: rate('1', '1'), second: rate('2', '2') }));
+          native.adapter.metadata.clear();
+          return { stopReason: 'error', diagnostic: 'Recoverable fixture failure' };
+        },
+      });
+      await saveRates(f, sheet({ scope }));
+      const initialFingerprint = readModelCostRates(f.dataDir).fingerprint;
+      await f.start();
+      let task = source;
+      if (review) {
+        await finish(f, source);
+        task = await ownerCommand(f, 'review.request', reviewCostArgs(f.store.require('tasks', source.id)));
+      }
+      await finish(f, task);
 
-for (const scenario of ['removed before preflight', 'removed after preflight', 'retained with new rates']) {
-  test(`a review retry checks the current equivalence group when it is ${scenario}`, async t => {
-    const f = await fixture(t);
-    const source = f.task({ title: 'Document with a retrying review' });
-    let changed = false;
-    const native = fakeNative(f, {
-      beforeDetails: async (_provider, model) => {
-        if (scenario !== 'removed after preflight' || changed || model !== economy || native.calls.length !== 2) return;
-        changed = true;
-        await saveRates(f);
-      },
-      activation: async (_request, next) => {
-        if (next !== 2) return;
-        if (scenario === 'removed before preflight') await saveRates(f);
-        if (scenario === 'retained with new rates') {
-          await saveRates(f, sheet({ scope: 'task-review', first: rate('1', '1'), second: rate('2', '2') }));
-        }
-        native.adapter.metadata.clear();
-        return { stopReason: 'error', diagnostic: 'Retrying an isolated review' };
-      },
+      const retained = scenario === 'repriced';
+      assert.deepEqual(native.calls.filter(call => call.taskId === task.id).map(call => call.options), [
+        { provider: channel, model: economy, reasoningEffort: 'medium' },
+        { provider: channel, model: retained ? economy : premium, reasoningEffort: 'medium' },
+      ]);
+      const attempts = [...f.store.attemptUsageRows('task', task.id)].map(({ attempt }) => attempt);
+      const completed = attempts[0].selection.costComparison;
+      assert.equal(completed.previousAttemptId, attempts.at(-1).id);
+      assert.equal(completed.reason, retained ? 'retry-route' : 'retry-route-unavailable');
+      const current = readModelCostRates(f.dataDir);
+      assert.equal(completed.sourceState, current.state);
+      assert.equal(completed.sourceFingerprint, current.fingerprint ?? null);
+      assert.notEqual(completed.sourceFingerprint, initialFingerprint);
+      const stale = attempts.filter(attempt => attempt.preflightOnly);
+      if (scenario === 'group removed after preflight') {
+        assert.equal(changed, true);
+        assert.equal(stale.length, 1);
+        assert.equal(stale[0].selection.costComparison.sourceFingerprint, initialFingerprint);
+      } else {
+        assert.equal(stale.length, 0);
+      }
+      assert.equal(f.store.require('tasks', task.id).attempts, 2);
+      assert.deepEqual(native.probes, []);
     });
-    await saveRates(f, sheet({ scope: 'task-review' }));
-    const initialFingerprint = readModelCostRates(f.dataDir).fingerprint;
-    await f.start();
-    await finish(f, source);
-    const review = await ownerCommand(f, 'review.request', reviewCostArgs(f.store.require('tasks', source.id)));
-    await finish(f, review);
-
-    const retained = scenario === 'retained with new rates';
-    assert.deepEqual(native.calls.filter(call => call.taskId === review.id).map(call => call.options), [
-      { provider: channel, model: economy, reasoningEffort: 'medium' },
-      { provider: channel, model: retained ? economy : premium, reasoningEffort: 'medium' },
-    ]);
-    const attempts = [...f.store.attemptUsageRows('task', review.id)].map(({ attempt }) => attempt);
-    const completed = attempts[0].selection.costComparison;
-    assert.equal(completed.reason, retained ? 'retry-route' : 'retry-route-unavailable');
-    assert.equal(completed.sourceFingerprint, readModelCostRates(f.dataDir).fingerprint);
-    assert.notEqual(completed.sourceFingerprint, initialFingerprint);
-    const stale = attempts.filter(attempt => attempt.preflightOnly);
-    if (scenario === 'removed after preflight') {
-      assert.equal(changed, true);
-      assert.equal(stale.length, 1);
-      assert.equal(stale[0].selection.costComparison.sourceFingerprint, initialFingerprint);
-    } else {
-      assert.equal(stale.length, 0);
-    }
-    assert.equal(f.store.require('tasks', review.id).attempts, 2);
-    assert.deepEqual(native.probes, []);
-  });
+  }
 }
 
 test('a native retry rechecks the same-depth route when the DSH default changes after preflight', async t => {
