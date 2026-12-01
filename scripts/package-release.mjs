@@ -82,9 +82,10 @@ async function buildCandidate(staging, commit, workflow) {
   assert(packed?.filename?.endsWith('.tgz') && path.basename(packed.filename) === packed.filename, 'npm pack returned an invalid archive name');
 
   const members = new Map(packed.files.map(file => [file.path, file.size]));
+  const releaseNotesInPackage = 'docs/release-package.md';
   for (const required of ['package.json', 'src/host/index.js', 'src/runtime/owned-job.cs', 'src/runtime/delivery-archive-worker.js', 'src/runtime/bare-transaction-hook.js',
     'lib/client.js', 'cordis.patch.yml', 'scripts/install.ps1', 'scripts/uninstall.ps1', 'scripts/profile-package.ps1', 'scripts/deployment-guard.mjs',
-    'LICENSE', 'THIRD_PARTY_NOTICES.md',
+    'LICENSE', 'THIRD_PARTY_NOTICES.md', 'CHANGELOG.md', releaseNotesInPackage, 'docs/validation.md', 'docs/iteration-2-release-report.md',
     'packages/codex-runtime/package.json', 'packages/codex-runtime/lib/index.js', 'packages/codex-runtime/lib/store.js', 'packages/codex-runtime/LICENSE']) {
     assert(members.get(required) > 0, `Package is missing nonempty ${required}`);
   }
@@ -109,6 +110,7 @@ async function buildCandidate(staging, commit, workflow) {
     package: { name: pkg.name, version: pkg.version, license: pkg.license },
     commit,
     workflow,
+    releaseNotesInPackage,
     build: { platform: process.platform, arch: process.arch, node: process.versions.node, npm: npm(['--version'], source).trim(), codexCli },
     requirements,
     checks: ['required package files', 'extracted npm ci', 'host entry', 'DSH client entry', 'Codex runtime entry', 'Codex CLI --version'],
