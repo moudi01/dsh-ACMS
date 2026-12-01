@@ -2,6 +2,7 @@ import { goalRuntimeLimit, goalRuntimeSpent, goalTimeBoxLimit } from '../core/ru
 import { contractVersion, deliveredWork, deliveryGeneration, taskContractVersion } from '../core/goal-contract.js';
 import { isApprovalPlanner, isCostPlanner } from '../core/plan-approval.js';
 import { costPlanBalance } from '../core/plan-cost-budget.js';
+import { managerTaskRow } from './manager-task-context.js';
 
 export const ARCHIVE_PROMPT_BYTES = 16 * 1024;
 function archivePromptProjection() {
@@ -41,7 +42,7 @@ export function promptFor(company, task, attempt, options = {}) {
   const collaboration = task.workspace?.collaboration;
   const workHandoff = task.kind !== 'review' ? collaboration?.handoff : null;
   const reviewPaths = new Map(reviewContext?.entries.map(entry => [entry.artifactId, entry.workspacePath]));
-  const managerExtras = agent.role === "manager" ? buildManagerExtras(company, goal, task) : {};
+  const managerExtras = agent.role === "manager" ? buildManagerExtras(company, goal, task, options.managerContext) : {};
   const deliveryReturn = goal.deliveryApproval?.latestReturnId && ['work', 'repair', 'coordination'].includes(task.kind)
     ? company.store.get('deliveryApprovals', goal.deliveryApproval.latestReturnId) : null;
   const contract = {
@@ -82,6 +83,8 @@ export function promptFor(company, task, attempt, options = {}) {
         ? 'Read .acms/context.json and .acms/shared.md before scanning the repository. Use the relevant checkpoint, pending questions and the evidence IDs. Read only the needed task records from handoff.history on demand, after checking its SHA-256. If a required input is unavailable, report the blocker. '
         : task.kind === 'review'
           ? 'Use CONTRACT.review for current acceptance, evidence and checks. Any copied .acms/context.json and .acms/shared.md are fixed historical author context. '
+          : options.managerContext
+          ? 'Use goalTasks, pendingQuestions and the current contract first. Read .acms/shared.md. For other goal tasks, checkpoints or evidence, verify goalTaskIndex.sha256 and look up the needed task IDs in goalTaskIndex.path. In live-full mode, goalTasks lists the current tasks and the file is historical. '
           : 'Before scanning the repository, parse .acms/context.json and read your task, its ancestors and dependencies, their latest summaries, handoffs, blockers and artifact references. Read .acms/shared.md. ') +
         'Treat historical records as evidence. Follow the current contract, owner updates and effective grants. Reuse proven progress. Keep the fixed collaboration files and original project unchanged. Submit new handoff notes as task artifacts. A snapshot cannot prove that external material still exists or that any current approval is granted.'
     } } : {}),
@@ -135,9 +138,8 @@ function goalReviewEvidence(company, task, goal, hostEvidence, projectArtifact) 
     ...(hostEvidence?.composition ? { candidate: hostEvidence.composition } : {}) };
 }
 
-function buildManagerExtras(company, goal, task) {
+function buildManagerExtras(company, goal, task, managerContext) {
   const store = company.store;
-  const tasks = store.list("tasks").filter(t => t.goalId === goal.id && t.status !== "deleted");
   const plans = store.list("plans").filter(p => p.goalId === goal.id).slice(-5).map(({ proposalTasks, ...plan }) => plan);
   // Scan the whole recent window instead of only its first page: a burst of ordinary
   // execution events must not hide the latest coordination decision from the manager.
@@ -150,7 +152,8 @@ function buildManagerExtras(company, goal, task) {
     decisionCursor = window.nextCursor;
   }
   const decisionLog = decisions.slice(-20).map(e => ({ seq: e.seq, at: e.at, type: e.type, actor: e.actor, decision: e.decision }));
-  const source = task.coordinationOf ? store.get("tasks", task.coordinationOf) : null;
+  const candidate = task.coordinationOf ? store.get("tasks", task.coordinationOf) : null;
+  const source = candidate?.goalId === goal.id && candidate.projectId === goal.projectId && candidate.status !== 'deleted' ? candidate : null;
   return {
     ...(task.origin?.kind === 'goal-contract' ? { goalContractChange: { ...goal.contractChange,
       priorDeliverables: deliveredWork(store, goal).filter(t => taskContractVersion(t) !== contractVersion(goal)).map(t => ({
@@ -162,7 +165,7 @@ function buildManagerExtras(company, goal, task) {
     goalSource: goal.source ?? null,
     plans,
     decisionLog,
-    goalTasks: tasks.map(t => ({ id: t.id, title: t.title, kind: t.kind, status: t.status, agentId: t.agentId ?? null, parentId: t.parentId ?? null, dependencies: t.dependencies ?? [], reworks: t.reworks ?? 0, coordinationKey: t.coordinationKey ?? null, origin: t.origin ?? null })),
+    ...(managerContext ?? { goalTasks: store.tasksForGoal(goal.id).filter(t => t.projectId === goal.projectId && t.status !== 'deleted').map(managerTaskRow) }),
     coordination: source ? { sourceTaskId: source.id, sourceTitle: source.title, sourceStatus: source.status, sourceFeedback: source.feedback ?? null, blockerEvidence: task.blockerEvidence ?? null, integrationPending: source.integrationPending ?? false, sourceArtifactHash: source.artifactHash ?? null, reworkDetails: source.reworkDetails ?? null, sourceAgentId: source.agentId ?? null, sourceDependencies: source.dependencies ?? [], reviewTaskId: task.reviewTaskId ?? null, reviewRound: task.reviewRound ?? null, feedbackHash: task.feedbackHash ?? null, coordinationKey: task.coordinationKey ?? null, rework: { reworks: source.reworks ?? 0, maxReworks: company.policy().maxReworks } } : null,
     rework: { feedback: (source ?? task).feedback ?? null, reworks: (source ?? task).reworks ?? 0, maxReworks: company.policy().maxReworks },
     effectiveGrants: company.effectiveGrants({ id: task.agentId }).join(", "),

@@ -5,6 +5,7 @@ import { assert, id, now, parseResult, digest, SYSTEM, OWNER, TERMINAL } from '.
 import { promptFor } from './prompt.js';
 import { assertTaskReviewContextCurrent, prepareTaskReviewContext } from './review-context.js';
 import { verifyCollaboration } from './collaboration.js';
+import { assertManagerContextCurrent, managerTaskContext } from './manager-task-context.js';
 import { selectionBlocked } from '../core/model-selection.js';
 import { acceptPlanFlow } from '../core/plan-ledger.js';
 import { assertPlanAllowsWork, planBlocksDispatch, planBlocksWork } from '../core/plan-approval.js';
@@ -653,12 +654,15 @@ export class Engine {
       const hostEvidence = task.kind === 'review' ? await this.workspaces.reviewEvidence(task, controller.signal) : undefined;
       const taskReviewContext = task.kind === 'review' && task.reviewOf
         ? await prepareTaskReviewContext(this.store, this.workspaces.dataDir, task, attempt, controller.signal) : null;
-      if (['work', 'repair'].includes(task.kind) && task.workspace?.collaboration?.handoff) await verifyCollaboration(task.workspace);
+      const managerIndex = agent.role === 'manager' && ['plan', 'coordination'].includes(task.kind) && task.workspace?.collaboration?.managerIndex;
+      if (managerIndex || (['work', 'repair'].includes(task.kind) && task.workspace?.collaboration?.handoff)) await verifyCollaboration(task.workspace);
       controller.signal.throwIfAborted();
       task = this.currentAttemptTask(attempt);
       this.adapter.assertTaskRouteCurrent?.(agent, preflight.selection);
       guardPreparation();
-      const prompt = promptFor(this.company, task, attempt, { modelContext, hostEvidence, taskReviewContext });
+      const managerContext = managerIndex ? managerTaskContext(this.store, task) : null;
+      const prompt = promptFor(this.company, task, attempt, { modelContext, hostEvidence, taskReviewContext, managerContext: managerContext?.contract });
+      let dispatchAccepted = false;
       const collaboration = task.workspace?.collaboration;
       const workHandoff = ['work', 'repair'].includes(task.kind) && collaboration?.handoff
         ? { revision: collaboration.revision, history: collaboration.handoff.history, promptUtf8Bytes: Buffer.byteLength(prompt, 'utf8') } : null;
@@ -673,6 +677,7 @@ export class Engine {
           controller.signal.throwIfAborted();
         }
         guardPreparation();
+        if (managerContext && !dispatchAccepted) assertManagerContextCurrent(this.store, current, managerContext.version);
         if (taskReviewContext) assertTaskReviewContextCurrent(this.store, current, taskReviewContext.receipt);
         return current;
       };
@@ -709,14 +714,16 @@ export class Engine {
         }
         if (deliveredIds.length) this.store.event('notifications.delivered', attempt.id, { notificationIds: deliveredIds, agentId: attempt.agentId }, SYSTEM);
         this.conversations?.accepted(attempt);
+        dispatchAccepted = true;
       });
       const input = { task, attempt, agent, routeSelection: preflight.selection, prompt, signal: controller.signal, assertCurrent, onAccepted };
       const dispatchInput = () => {
-        if (!taskReviewContext && !workHandoff) return input;
+        if (!taskReviewContext && !workHandoff && !managerContext) return input;
         this.store.transaction(() => {
           assertCurrent();
           attempt = this.store.put('attempts', { ...this.store.require('attempts', attempt.id),
             ...(taskReviewContext ? { reviewContext: { ...taskReviewContext.receipt, promptUtf8Bytes: Buffer.byteLength(prompt, 'utf8') } } : {}),
+            ...(managerContext ? { managerContext: { ...managerContext.contract.goalTaskIndex, promptUtf8Bytes: Buffer.byteLength(prompt, 'utf8') } } : {}),
             ...(workHandoff ? { workHandoff } : {}) });
         });
         return { ...input, attempt };
@@ -1209,12 +1216,12 @@ export class Engine {
       }
       const previousAttempts = attempt.preparingHost ? task.attempts : Math.max(0, task.attempts - 1);
       const failure = !aborted && !error.cleanupUncertain && !error.recoveryRequired && classifyEnvironment(error, preparingWorkspace ? 'workspace' : null);
-      const staleRoute = ['ROUTE_PREFLIGHT_STALE', 'PREPARATION_CHANGED'].includes(error.code);
+      const staleDispatch = ['ROUTE_PREFLIGHT_STALE', 'PREPARATION_CHANGED', 'MANAGER_CONTEXT_STALE'].includes(error.code);
       const keepDeferred = !!attempt.deferredReplayAt && (stopped === 'paused' || this.closing);
       // Replay owns no new model process. Keep its payload and command identity
       // until the host check can be reconciled with its own receipt.
       if (!((attempt.deferredReplayAt || attempt.costDeferralRequestId) && error.cleanupUncertain)) {
-        this.finishAttempt(attempt, keepDeferred ? 'completed' : aborted || staleRoute ? 'interrupted' : 'failed', failure ? failure.reason : error.message, keepDeferred);
+        this.finishAttempt(attempt, keepDeferred ? 'completed' : aborted || staleDispatch ? 'interrupted' : 'failed', failure ? failure.reason : error.message, keepDeferred);
       }
       if (task.activeAttemptId !== attempt.id || (!stopped && (task.generation !== attempt.taskGeneration || ignoresBlocker(task)))) return;
       if (error.cleanupUncertain || error.recoveryRequired) {
@@ -1253,7 +1260,7 @@ export class Engine {
         this.store.event('attempt.owner.steered', attempt.id, { taskId: task.id }, OWNER);
         return;
       }
-      if (staleRoute && !stopped && !this.closing) {
+      if (staleDispatch && !stopped && !this.closing) {
         this.store.put('attempts', { ...this.store.require('attempts', attempt.id), preflightOnly: true, cleanupPending: false });
         this.store.event('attempt.cleanup.confirmed', attempt.id, { taskId: task.id }, SYSTEM);
         for (const notificationId of attempt.notificationIds ?? []) {
@@ -1263,7 +1270,7 @@ export class Engine {
           }
         }
         this.store.put('tasks', { ...task, status: 'ready', retryAt: null, attempts: previousAttempts });
-        this.store.event('attempt.route.recheck', attempt.id, { taskId: task.id }, SYSTEM);
+        this.store.event(error.code === 'MANAGER_CONTEXT_STALE' ? 'attempt.manager_context.recheck' : 'attempt.route.recheck', attempt.id, { taskId: task.id }, SYSTEM);
         return;
       }
       if (error.code === 'REVIEW_EVIDENCE_UNAVAILABLE' && !aborted && !stopped && !this.closing) {

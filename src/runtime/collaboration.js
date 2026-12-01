@@ -1,8 +1,9 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { assert } from '../core/util.js';
+import { assert, digest } from '../core/util.js';
 import { contractVersion, deliveryGeneration, taskContractVersion } from '../core/goal-contract.js';
+import { managerTaskFacts } from './manager-task-context.js';
 
 const FORMAT = 'acms.collaboration.v1';
 const HANDOFF = 'acms.task-handoff.v1';
@@ -83,17 +84,18 @@ function attemptEvidence({id,status,startedAt,finishedAt,summary,handoff,taskGen
   return {id,status,startedAt,finishedAt,summary,handoff,taskGeneration,goalContractVersion};
 }
 
-export function collaborationSnapshot(company, project, goalId, handoff = false) {
+export function collaborationSnapshot(company, project, goalId, handoff = false, managerIndex = false) {
   const store = company.store;
   const tasks = (goalId ? store.tasksForGoal(goalId) : store.list('tasks')).filter(t => t.projectId === project.id && t.status !== 'deleted');
   const ids = new Set(tasks.map(t => t.id));
   const attempts = byTask(store.list('attempts'), ids); const artifacts = byTask(store.list('artifacts'), ids);
   const taskMap = new Map(tasks.map(t => [t.id, t]));
   const goals = (goalId ? [store.get('goals', goalId)] : store.list('goals')).filter(g => g?.projectId === project.id);
-  assert(!handoff || goals.length === 1, 'COLLABORATION_PROJECT', '任务交接与当前目标的项目归属不符');
+  assert(!(handoff || managerIndex) || goals.length === 1, 'COLLABORATION_PROJECT', '任务交接与当前目标的项目归属不符');
   const snapshot = {
     format: FORMAT, project: { id: project.id, name: project.name },
-    goals: goals.map(({id,title,description,acceptance,status})=>({id,title,description,acceptance,status})),
+    goals: goals.map(goal => ({ id: goal.id, title: goal.title, description: goal.description, acceptance: goal.acceptance,
+      status: goal.status, ...(managerIndex ? { contractVersion: contractVersion(goal) } : {}) })),
     tasks: tasks.map(t => {
       const history = attempts.get(t.id) ?? [];
       const eligible = handoff ? history.filter(a => a.finishedAt || a.summary || a.handoff) : history;
@@ -103,6 +105,9 @@ export function collaborationSnapshot(company, project, goalId, handoff = false)
       if (latest && !recent.includes(latest)) recent.unshift(latest);
       return {
         id: t.id, title: t.title, status: t.status, kind: t.kind, parentId: t.parentId, dependencies: t.dependencies,
+        ...(managerIndex ? { reworks: t.reworks ?? 0, coordinationKey: t.coordinationKey ?? null, origin: t.origin ?? null,
+          taskGeneration: t.generation, goalContractVersion: taskContractVersion(t), coordinationOf: t.coordinationOf ?? null,
+          reviewTaskId: t.reviewTaskId ?? null } : {}),
         description: t.description, acceptance: t.acceptance, agentId: t.agentId, blocker: t.blocker, feedback: t.feedback, lastAnswer: t.lastAnswer,
         attempts: handoff ? recent.map(attemptEvidence) : recent.map(({id,status,startedAt,finishedAt,summary,handoff})=>({id,status,startedAt,finishedAt,summary,handoff})),
         artifacts: (artifacts.get(t.id) ?? []).map(({id,path,title,hash,bytes,attemptId})=>({id,path,title,hash,bytes,
@@ -113,11 +118,11 @@ export function collaborationSnapshot(company, project, goalId, handoff = false)
           historicalCheckpointId: checkpoint.historical?.id ?? null } : {}),
       };
     }),
-    interactions: store.list('interactions').filter(i => ids.has(i.taskId) && i.status === 'pending' && (!handoff ||
+    interactions: store.pendingInteractions().filter(i => ids.has(i.taskId) && (!(handoff || managerIndex) ||
       ((!i.goalId || i.goalId === goalId) && (i.taskGeneration === undefined || i.taskGeneration === taskMap.get(i.taskId).generation))))
-      .map(({id,taskId,kind,reason,question})=>({...(handoff ? { id } : {}),taskId,kind,reason,question})),
+      .map(({id,taskId,kind,reason,question})=>({...(handoff || managerIndex ? { id } : {}),taskId,kind,reason,question})),
   };
-  return { snapshot, ...(handoff ? { goalContractVersion: contractVersion(goals[0]) } : {}) };
+  return { snapshot, ...(handoff || managerIndex ? { goalContractVersion: contractVersion(goals[0]) } : {}) };
 }
 
 function focusedTasks(task, rows) {
@@ -230,14 +235,15 @@ export async function syncCollaboration(company, project, task, workspace) {
   assert(st?.size <= 262144, 'COLLABORATION_SIZE', 'shared.md 不得超过 256 KiB；大型证据请放入独立任务文档');
   const notes = await fs.readFile(notesPath, 'utf8');
   const shouldCompact = ['work', 'repair'].includes(task.kind);
-  const { snapshot, goalContractVersion } = company.store.readSnapshot(() => collaborationSnapshot(company, project, task.goalId, shouldCompact));
+  const managerIndex = ['plan', 'coordination'].includes(task.kind) && task.agentId && company.store.get('agents', task.agentId)?.role === 'manager';
+  const { snapshot, goalContractVersion } = company.store.readSnapshot(() => collaborationSnapshot(company, project, task.goalId, shouldCompact, managerIndex));
   const compact = shouldCompact ? compactHandoff(task, snapshot, goalContractVersion) : null;
   const text = compact?.text ?? json(snapshot); const revision = hash(text + notes);
   const folder = await workspaceFolder(workspace, true);
   const hashes = {};
-  if (compact) {
-    const { sha256 } = compact.metadata.history;
-    await publishHandoffHistory(folder, sha256, compact.history);
+  if (compact || managerIndex) {
+    const sha256 = compact?.metadata.history.sha256 ?? hash(text);
+    await publishHandoffHistory(folder, sha256, compact?.history ?? text);
     hashes[historyFilename(sha256)] = sha256;
   }
   const files = new Map([['shared.md', notes], ['README.md', README], ['context.json', text]]);
@@ -247,6 +253,8 @@ export async function syncCollaboration(company, project, task, workspace) {
     hashes[file] = hash(contents);
   }
   return { ...workspace, collaboration: { revision, index: '.acms/context.json', notes: '.acms/shared.md', taskId: task.id, files: hashes,
+    ...(managerIndex ? { managerIndex: { goalId: task.goalId, projectId: project.id, goalContractVersion, taskGeneration: task.generation,
+      taskDigest: digest(snapshot.tasks.map(managerTaskFacts)) } } : {}),
     ...(compact ? { handoff: compact.metadata } : {}) } };
 }
 
