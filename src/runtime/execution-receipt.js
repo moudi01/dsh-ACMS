@@ -73,6 +73,12 @@ export class ExecutionReceipt {
     this.value = { ...this.value, ...fields, updatedAt: new Date().toISOString() };
     atomicJson(this.paths.file, this.value);
   }
+  recordTurnSubmission(started, submitted) {
+    // No disk write between the final dispatch guard and submitting the request.
+    // The next receipt publication, at latest finish(), includes this observed window.
+    if (this.value.usageRate) this.value.usageRate = { ...this.value.usageRate,
+      requestStartedAt: new Date(started).toISOString(), requestSubmittedAt: new Date(submitted).toISOString() };
+  }
   finish(response, error, { requestNotSent = false } = {}) {
     if (error?.cleanupUncertain) {
       this.update({ status: 'reconciling', cleanupConfirmed: false, reason: error.message });

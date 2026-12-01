@@ -280,7 +280,7 @@ function UsageEstimate({ estimate }) {
   return <><p>估算费用 {formatUsd(estimate.amountPicoUsd, 12)} · {rate.modelProvider} / {rate.model} · 服务层级 {rate.serviceTier ?? '默认'}</p>
     <p>每百万 token 单价 · 未缓存输入 {usdFromMicros(rate.uncachedInputMicros)} · 缓存读取 {usdFromMicros(rate.cachedInputMicros)} · 输出 {usdFromMicros(rate.outputMicros)}</p>
     <p>费率来源 {rate.source} · 版本 {rate.version} · 生效 {rate.effectiveFrom} 至 {rate.expiresAt}</p>
-    <p>派发取价 {rate.capturedAt} · SHA-256 <code>{rate.fingerprint}</code></p></>;
+    <p>读取费率 {rate.capturedAt}{rate.requestSubmittedAt && ` · 请求提交 ${rate.requestSubmittedAt}`} · SHA-256 <code>{rate.fingerprint}</code></p></>;
 }
 
 function formatUsd(value, scale) {

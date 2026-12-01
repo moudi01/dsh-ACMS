@@ -3,6 +3,7 @@ import test from 'node:test';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol';
 import { DshAdapter } from '../src/adapters/dsh.js';
 import { PairedRuntimes } from '../src/adapters/paired.js';
 import { defaultSimulation } from '../src/adapters/simulated.js';
@@ -366,22 +367,26 @@ test('usage rates require one exact current Codex route and recover with the con
   assert.equal(get({ ...ref, provider: 'paired:other' }), null);
   assert.equal(get({ ...ref, runtime: 'runner' }), null);
   assert.equal(get({ ...ref, kind: 'chat' }), null);
-  const snapshot = get();
-  assert.equal(snapshot.version, 'v1');
+  const prepared = get();
+  assert.equal(prepared.version, 'v1');
   const receipt = new ExecutionReceipt(f.dataDir, ref);
-  receipt.update({ usageRate: snapshot });
+  receipt.update({ usageRate: prepared });
+  receipt.recordTurnSubmission(Date.now(), Date.now());
   const original = { source: 'codex-app-server', threadId: route.threadId, turnId: 'turn-one', servedModel: route.model, modelProvider: route.modelProvider,
     counts: { inputTokens: huge - 2, cachedInputTokens: 1, cacheWriteInputTokens: 3, outputTokens: 2, reasoningOutputTokens: 2, totalTokens: huge } };
   receipt.finish(null, Object.assign(new Error('failed after usage'), { meteredUsage: original }));
   t.mock.timers.setTime(Date.parse(priceSheet.expiresAt));
   await writeFile(prices, '{}');
   const fact = readExecution(f.dataDir, attempt);
+  const snapshot = fact.usageRate;
   const saved = withAttemptUsage(attempt, fact);
   assert.equal(saved.meteredUsage.estimate.amountPicoUsd, (BigInt(huge - 3) * BigInt(huge) + 11n).toString());
   assert.equal(withAttemptUsage(saved, { ...fact, usageRate: null }), saved);
   const cost = (rate, usage) => withAttemptUsage(attempt, { ...fact, usageRate: rate, meteredUsage: usage }).meteredUsage.estimate;
   assert.equal(cost(undefined, fact.meteredUsage), undefined);
-  for (const changes of [{ runKey: 'other' }, { threadId: 'another' }, { modelProvider: 'other-channel' }, { capturedAt: priceSheet.expiresAt }])
+  assert.equal(cost(prepared, fact.meteredUsage), undefined);
+  for (const changes of [{ runKey: 'other' }, { threadId: 'another' }, { modelProvider: 'other-channel' }, { capturedAt: priceSheet.expiresAt },
+    { requestStartedAt: '2025-12-31T23:59:59Z' }, { requestSubmittedAt: '2025-12-31T23:59:59Z' }])
     assert.equal(cost({ ...snapshot, ...changes }, fact.meteredUsage), undefined);
   assert.equal(cost(snapshot, { ...fact.meteredUsage, modelRerouted: true }), undefined);
   for (const counts of [{ cachedInputTokens: null }, { totalTokens: 27 }, { reasoningOutputTokens: 10 }, { cacheWriteInputTokens: huge }]) {
@@ -428,6 +433,51 @@ test('failed Codex price snapshot write leaves an undispatched receipt', { skip:
   assert.equal(fact.undispatchedRunKey, ref.runKey);
   assert.equal(fact.meteredUsage, undefined);
   await assert.rejects(readFile(calls), { code: 'ENOENT' });
+});
+
+for (const [name, prepareDelay, writeDelay, priced] of [
+  ['before expiry', 999, 0, true], ['exact expiry', 1000, 0, false],
+  ['after expiry', 1001, 0, false], ['crossing expiry in the write', 999, 1, false],
+]) test(`Codex uses the submitted turn's rate window: ${name}`, { skip: process.platform !== 'win32' }, async t => {
+  const f = await fixture(t), calls = path.join(f.root, 'rate-window.jsonl');
+  const model = { id: priceRow.provider, model: priceRow.model, runtime: 'codex-app-server', name: 'Window fixture',
+    command: process.execPath, args: [runner, 'codex-app-server', calls, 'usage'], persistent: false };
+  f.store.put('externalModels', model);
+  const start = Date.parse(priceSheet.effectiveFrom), at = ms => new Date(start + ms).toISOString();
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  await writeFile(path.join(f.dataDir, 'codex-usage-rates.json'), JSON.stringify({ ...priceSheet, expiresAt: at(1000) }));
+  const update = ExecutionReceipt.prototype.update;
+  t.mock.method(ExecutionReceipt.prototype, 'update', function(fields) {
+    update.call(this, fields);
+    if (fields.usageRate) t.mock.timers.tick(prepareDelay);
+  });
+  const request = JsonRpcLineTransport.prototype.request;
+  t.mock.method(JsonRpcLineTransport.prototype, 'request', function(method, ...args) {
+    if (method === 'turn/start') t.mock.timers.tick(writeDelay);
+    return request.call(this, method, ...args);
+  });
+  const paired = new PairedRuntimes(f.company, f.dataDir);
+  const adapter = new DshAdapter({ get: () => null, subagents: { providers: new Map() } }, f.company, f.dataDir, { paired });
+  f.engine.adapter = { start: input => adapter.start(input), reconcile: old => adapter.reconcile(old) };
+  const task = f.task();
+  await f.start();
+  await until(() => f.store.require('tasks', task.id).status === 'succeeded' && !f.engine.live.size);
+  const rows = await view(f, { taskId: task.id });
+  assert.equal(rows.summary.totalTokens.subtotal, '25');
+  assert.deepEqual(rows.estimatedCost, { currency: 'USD', estimated: Number(priced), unknown: Number(!priced), subtotalPicoUsd: priced ? '65' : null });
+  assert.equal((await readFile(calls, 'utf8')).trim().split('\n').length, 1);
+  const restored = new Store(f.store.filename);
+  try {
+    const saved = restored.require('attempts', rows.attempts[0].id);
+    const fact = readExecution(f.dataDir, saved);
+    assert.equal(fact.usageRate.capturedAt, at(0));
+    assert.equal(fact.usageRate.requestStartedAt, at(prepareDelay));
+    assert.equal(fact.usageRate.requestSubmittedAt, at(prepareDelay + writeDelay));
+    await writeFile(path.join(f.dataDir, 'codex-usage-rates.json'), '{}');
+    const replay = withAttemptUsage({ ...saved, meteredUsage: undefined }, fact);
+    assert.deepEqual(replay.meteredUsage, saved.meteredUsage);
+    assert.equal(withAttemptUsage(replay, fact), replay);
+  } finally { restored.close(); }
 });
 
 for (const behavior of ['silent', 'reroute-no-usage', 'usage-reroute']) test(`paired Codex keeps ${behavior} evidence on disk and in owner usage`, { skip: process.platform !== 'win32' }, async t => {

@@ -37,11 +37,13 @@ export function captureCodexUsageRate(dataDir, ref, route) {
 
 export function codexUsageEstimate(ref, usage, rate) {
   const captured = utcInstant(rate?.capturedAt);
+  const started = utcInstant(rate?.requestStartedAt), submitted = utcInstant(rate?.requestSubmittedAt);
   if (!rate || usage.modelRerouted || rate.runKey !== ref.runKey || rate.provider !== ref.provider || rate.model !== ref.model ||
       rate.threadId !== usage.threadId || rate.model !== usage.servedModel || rate.modelProvider !== usage.modelProvider ||
       !boundedText(rate.modelProvider, 200) || !validTier(rate.serviceTier) ||
       !boundedText(rate.source, 120) || !boundedText(rate.version, 80) || typeof rate.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(rate.fingerprint) ||
-      rate.unit !== modelCostRateUnit || !(utcInstant(rate.effectiveFrom) <= captured && captured < utcInstant(rate.expiresAt)) || !validPrices(rate)) return null;
+      rate.unit !== modelCostRateUnit || !(utcInstant(rate.effectiveFrom) <= captured && captured <= started &&
+      started <= submitted && submitted < utcInstant(rate.expiresAt)) || !validPrices(rate)) return null;
   const { inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens, reasoningOutputTokens, totalTokens } = usage.counts;
   if ([inputTokens, cachedInputTokens, outputTokens].some(value => value === null) || cachedInputTokens > inputTokens ||
       cacheWriteInputTokens > inputTokens - cachedInputTokens || reasoningOutputTokens > outputTokens ||
@@ -53,5 +55,6 @@ export function codexUsageEstimate(ref, usage, rate) {
   const { provider, model, modelProvider, serviceTier, source, version, fingerprint, unit, effectiveFrom, expiresAt, capturedAt,
     uncachedInputMicros, cachedInputMicros, outputMicros } = rate;
   return { currency: 'USD', amountPicoUsd: amount.toString(), rate: { provider, model, modelProvider, serviceTier,
-    source, version, fingerprint, unit, effectiveFrom, expiresAt, capturedAt, uncachedInputMicros, cachedInputMicros, outputMicros } };
+    source, version, fingerprint, unit, effectiveFrom, expiresAt, capturedAt, requestStartedAt: rate.requestStartedAt,
+    requestSubmittedAt: rate.requestSubmittedAt, uncachedInputMicros, cachedInputMicros, outputMicros } };
 }

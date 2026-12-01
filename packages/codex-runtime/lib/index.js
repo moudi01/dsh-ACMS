@@ -265,9 +265,7 @@ var CodexAppServerWire = class {
 		this.turnCompleted = completion;
 		const threadId = this.threadId;
 		try {
-			this.options.beforeTurn?.(this.threadRoute);
-			this.usage.begin();
-			const turn = object(object(await this.guarded(this.transport.request("turn/start", {
+			const request = {
 				threadId,
 				...(this.options.reasoningEffort ? { effort: this.options.reasoningEffort } : {}),
 				input: texts.map((text) => ({
@@ -275,7 +273,14 @@ var CodexAppServerWire = class {
 					text,
 					text_elements: []
 				}))
-			}, signal), signal), "turn/start response").turn, "turn/start turn");
+			};
+			this.options.beforeTurn?.(this.threadRoute);
+			this.usage.begin();
+			const writeStarted = Date.now();
+			// JsonRpcLineTransport submits the frame synchronously and returns the pending reply.
+			const reply = this.transport.request("turn/start", request, signal);
+			this.options.onTurnSubmitted?.(writeStarted, Date.now());
+			const turn = object(object(await this.guarded(reply, signal), "turn/start response").turn, "turn/start turn");
 			this.commitTurnId(string(turn.id, "turn/start turn id"));
       if (this.store.summary.currentTurn !== this.turnId) {
         this.store.update({ status: "running", lastStatus: "running", currentTurn: this.turnId, turnId: this.turnId,

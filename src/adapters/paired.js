@@ -221,6 +221,7 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
           beforeDispatch();
           input.onDispatch();
         },
+        onTurnSubmitted: (started, submitted) => receipt.recordTurnSubmission(started, submitted),
         onModelRerouted: (threadId, turnId, status) => {
           if (!['chat', 'probe'].includes(input.kind)) receipt.update({ reroutedTurn: { runKey: input.execution.runKey, threadId, turnId, status } });
         },
