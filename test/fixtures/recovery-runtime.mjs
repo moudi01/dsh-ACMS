@@ -18,7 +18,7 @@ if (protocol === 'runner') {
     if (r.method === 'initialize') reply({});
     if (r.method === 'thread/start' || r.method === 'thread/resume') {
       if (p.approvalPolicy !== 'never' || p.sandbox !== 'workspace-write') throw new Error('Permission policy changed');
-      reply({ thread: { id: 'fixture-thread', ephemeral: false }, model: p.model });
+      reply({ thread: { id: 'fixture-thread', ephemeral: false }, model: p.model, modelProvider: 'fixture-channel', serviceTier: null });
     }
     if (r.method === 'turn/start') {
       mark(); reply({ turn: { id: 'fixture-turn' } });

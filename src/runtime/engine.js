@@ -132,7 +132,7 @@ export class Engine {
       if (fact.meteredUsage || fact.undispatchedRunKey) {
         const accounted = withAttemptUsage(previous, fact);
         if (accounted !== previous) previous = this.store.transaction(() => this.store.put('attempts', accounted));
-        const { meteredUsage, ...recovery } = fact;
+        const { meteredUsage, usageRate, ...recovery } = fact;
         fact = recovery;
       }
       if (previous.reviewResultRejected) {

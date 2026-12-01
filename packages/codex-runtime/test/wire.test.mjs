@@ -82,6 +82,20 @@ test('wire rejects a mismatched model before submitting a turn', async t => {
   await assert.rejects(harness(t, { returnedModel: 'foreign-model' }), /different model/);
 });
 
+test('rerouting affects pricing only for this turn and retains its reported tokens', async t => {
+  for (const id of [TURN, 'older-turn']) {
+    const h = await harness(t, { onTurn({ server }) {
+      server.notify('model/rerouted', { threadId: THREAD, turnId: id, fromModel: 'gpt-6-astra', toModel: 'other' });
+      meter(server, { totalTokens: 3 }, { totalTokens: 3 });
+      answer(server);
+      terminal(server);
+    } });
+    await h.run();
+    assert.equal(h.wire.usage.result().counts.totalTokens, 3);
+    assert.equal(h.wire.usage.result().modelRerouted === true, id === TURN);
+  }
+});
+
 test('wire uses initialize handshake and durable start/resume permission fields', async t => {
   for (const [mode, expected] of [
     ...['acms-workspace', 'acms-review'].map(mode => [mode, { approvalPolicy: 'never', sandbox: 'workspace-write', config: { 'features.multi_agent': false, 'sandbox_workspace_write.writable_roots': [] } }]),

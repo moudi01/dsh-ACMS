@@ -6,6 +6,7 @@ import { assert, digest, OWNER, parseResult } from '../core/util.js';
 import { parsePairedResult } from './paired-result.mjs';
 import { ThreadStore } from '../../packages/codex-runtime/lib/store.js';
 import { executionIdentity, ExecutionReceipt, assertNoUnknownRuns, readExecution } from '../runtime/execution-receipt.js';
+import { captureCodexUsageRate } from '../runtime/codex-usage-cost.js';
 import { environmentFailure, fileIdentity, programIdentity } from '../runtime/preflight.js';
 
 const PROTOCOL = 'acms.runner.v1';
@@ -121,7 +122,12 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
     let response, failure, dispatchStarted = false;
     try {
       receipt.update({ status: 'running' });
-      response = await this.runRunner(modelId, { ...input, execution: ref, onDispatch: () => { dispatchStarted = true; } }, signal);
+      const onDispatch = route => {
+        const usageRate = captureCodexUsageRate(this.dataDir, ref, route);
+        if (usageRate) receipt.update({ usageRate });
+        dispatchStarted = true;
+      };
+      response = await this.runRunner(modelId, { ...input, execution: ref, onDispatch }, signal);
       return response;
     } catch (error) { failure = error; throw error; }
     finally {
@@ -214,7 +220,7 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
         permissionMode: 'acms-workspace', store, spawn: spec => this.ownedProcess({ ...spec, runMs: this.company.policy().turnTimeoutMs }, { spawn: this.spawn, cleanupMs: this.cleanupMs, signal, beforeStart: beforeDispatch }), env: { ELECTRON_RUN_AS_NODE: '1' },
         disposeGraceMs: 5000, startupTimeoutMs: 60000, turnTimeoutMs: this.company.policy().turnTimeoutMs,
         onAccepted: input.onAccepted,
-        beforeTurn: () => { beforeDispatch(); input.onDispatch(); },
+        beforeTurn: route => { beforeDispatch(); input.onDispatch(route); },
         onNotification: (method, p) => {
           if (method === 'item/agentMessage/delta') { const item = run.messages.get(p.itemId) ?? { id: p.itemId, text: '' }; item.text = (item.text + p.delta).slice(-65536); run.messages.set(item.id, item); }
           if (method === 'item/completed' && p.item?.type === 'agentMessage') run.messages.set(p.item.id, { id: p.item.id, text: (p.item.text ?? '').slice(0,65536) });

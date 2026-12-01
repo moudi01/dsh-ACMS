@@ -148,6 +148,7 @@ var CodexAppServerWire = class {
 	turnCompleted;
 	earlyTurnNotifications = [];
 	earlyUsageCount = 0;
+	earlyRerouteCount = 0;
 	earlyThreadNotifications = [];
 	lastFinalAnswer;
 	lastPartialAnswer;
@@ -240,6 +241,7 @@ var CodexAppServerWire = class {
     if (thread.ephemeral === true) throw new Error("codex-runtime: server returned an ephemeral thread");
     if (previous && id !== previous) throw new Error("codex-runtime: resume returned a different thread id");
     this.threadId = id;
+    this.threadRoute = { threadId: id, model: response.model, modelProvider: response.modelProvider, serviceTier: response.serviceTier };
     this.usage.open(id, Boolean(previous));
     for (const notification of this.earlyThreadNotifications.splice(0)) {
       const notificationThread = notification.params?.threadId ?? notification.params?.thread?.id;
@@ -263,7 +265,7 @@ var CodexAppServerWire = class {
 		this.turnCompleted = completion;
 		const threadId = this.threadId;
 		try {
-			this.options.beforeTurn?.();
+			this.options.beforeTurn?.(this.threadRoute);
 			this.usage.begin();
 			const turn = object(object(await this.guarded(this.transport.request("turn/start", {
 				threadId,
@@ -512,6 +514,11 @@ var CodexAppServerWire = class {
 		}
 	}
 	handleNotification(method, params, order) {
+		if (method === 'model/rerouted' && this.turnCompleted && !this.terminalObserved && params?.threadId === this.threadId) {
+			if (this.turnId === undefined && this.earlyRerouteCount++ < 64) this.earlyTurnNotifications.push({ method, params });
+			else if (!this.turnId || !params.turnId || params.turnId === this.turnId) this.usage.modelRerouted = true;
+			return;
+		}
 		if (method === "thread/tokenUsage/updated") {
 			if (this.turnCompleted !== void 0 && this.turnId === void 0) {
 				if (params?.threadId !== this.threadId) return;
@@ -892,7 +899,7 @@ async function startCodexRun(request, spec) {
     spec.outcome = timedOut ? "timeout" : value.stopReason;
     spec.failure ??= wire.collectFailure();
     spec.store.update({ terminalResult: value });
-    return { ...value, ...ids, meteredUsage: wire.usage.result(), diagnostic: [value.diagnostic, timedOut ? "Codex turn timeout exceeded" : undefined, identity].filter(Boolean).join("\n") };
+    return { ...value, ...ids, meteredUsage: wire.usage.result(wire.threadRoute), diagnostic: [value.diagnostic, timedOut ? "Codex turn timeout exceeded" : undefined, identity].filter(Boolean).join("\n") };
   }).finally(() => clearTimeout(timeout));
   const handle = subprocessRunHandle({
 		id: brandString(randomUUID()),

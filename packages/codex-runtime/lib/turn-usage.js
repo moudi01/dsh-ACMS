@@ -73,8 +73,9 @@ export class CodexTurnUsage {
 
   finish() { this.terminal = true; }
 
-  result() {
+  result(route) {
     if (!this.terminal || !this.observed || this.unknown || this.threadId.length > 256 || this.turnId.length > 256) return null;
-    return { source: 'codex-app-server', threadId: this.threadId, turnId: this.turnId, counts: { ...this.amounts } };
+    return { source: 'codex-app-server', threadId: this.threadId, turnId: this.turnId, counts: { ...this.amounts },
+      ...(this.modelRerouted ? { modelRerouted: true } : route?.model && route.modelProvider ? { servedModel: route.model, modelProvider: route.modelProvider } : {}) };
   }
 }

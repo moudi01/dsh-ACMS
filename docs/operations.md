@@ -138,7 +138,30 @@
 
 本页覆盖 ACMS 任务执行。外部对话、监控和连通性检测属于此范围之外。累计执行时间、供应商订阅额度、估算费用和实际账单各有独立口径。
 
+配对 Codex app-server 任务可按所有者的本地费率给出逐次费用估算。在公司数据目录创建 `codex-usage-rates.json`。下面使用虚构的配对 ID、通道和单价，需要换成该配对实际使用的费率。文件上限为 64 KiB。
+
+```json
+{
+  "schema": "acms-codex-usage-rates/1",
+  "unit": "USD-micros-per-million-tokens",
+  "source": "费用表的可核对出处",
+  "version": "example-1",
+  "effectiveFrom": "2026-12-01T00:00:00Z",
+  "expiresAt": "2027-01-01T00:00:00Z",
+  "routes": [{
+    "provider": "paired:example", "modelProvider": "example-channel", "model": "example-model", "serviceTier": null,
+    "uncachedInputMicros": "1000000", "cachedInputMicros": "250000", "outputMicros": "3000000"
+  }]
+}
+```
+
+用实际配对 ID 和本轮开线程或续接时服务端返回的 `modelProvider`、`model`、`serviceTier` 精确匹配一行。`serviceTier: null` 匹配服务端明确返回的默认层级。价格单位是每百万 token 的微美元，字段使用非负整数字符串。费率从生效时刻起适用，到期时刻起失效。宿主在发送 `turn/start` 前固定来源、版本、费率、取价时间及文件 SHA-256。重试按新一轮取价，恢复时沿用原回执和单价。服务端缺少路由字段、报告本轮改派模型、费率缺失或过期，以及旧记录没有取价快照时，估算均显示未知。[Codex 线程启动协议](https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/app-server-protocol/schema/typescript/v2/ThreadStartResponse.ts)
+
+此格式适用于缓存写入按未缓存输入单价、推理按普通输出单价计费的组合。将输入总量减去缓存读取量后乘以未缓存输入单价，再加上缓存读取量乘以缓存单价，以及输出总量乘以输出单价。缓存写入和推理明细已在相应总量中。只对清理已确认、可归属本轮、输入与输出之和等于报告总量的收据估算。参与计算的字段缺报或矛盾时金额未知。费用小计只含已估价的执行，页面另列金额未知次数。可展开逐次记录核对当时的费率和来源。估算不会更改目标金额上限、预留或实际费用账本。
+
 所有者宿主也可读 `GET /api/acms/usage?goalId=<目标 ID>` 或 `GET /api/acms/usage?taskId=<任务 ID>`。默认每页 30 条，可用 `limit` 请求 1 至 100 条，下一页将返回的 `nextBefore` 传给 `before`。汇总按该页受支持的字段分别计算，未知字段的小计为 `null`，明确为零的小计为字符串 `"0"`。
+
+逐次记录的 `costEstimate` 给出费率依据和 `amountPicoUsd`，金额未知时返回 `null`。各范围的 `estimatedCost` 提供已估价次数、终态金额未知次数和 `subtotalPicoUsd`。金额按一万亿分之一美元精确计算，并以十进制整数字符串返回。等待终态及未执行的记录沿用用量覆盖栏的单独计数。
 
 完整范围使用 `GET /api/acms/usage/summary` 并指定相同的 `goalId` 或 `taskId`。顶层覆盖和小计始终包含该范围的全部保留记录。分组可设为 `groupBy=route`（默认）或 `groupBy=date`，后者返回 `dateBasis=started-at-utc`。每页默认 20 组，`limit` 上限 100，下一页把 `nextAfter` 原样传给 `after`。路由按固定长度的指纹排序，日期按 UTC 从新到旧排序，未知组排在最后。
 

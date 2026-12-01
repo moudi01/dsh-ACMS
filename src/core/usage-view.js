@@ -6,9 +6,11 @@ function usageAttempt(attempt) {
   const pending = attempt.cleanupPending || ['preparing', 'running', 'cancelling', 'reconciling'].includes(attempt.status);
   return { id: attempt.id, taskId: attempt.taskId, goalId: attempt.goalId, kind: attempt.kind ?? null,
     status: attempt.status, startedAt: attempt.startedAt ?? null, finishedAt: usage?.finishedAt ?? attempt.finishedAt ?? null,
-    provider: attempt.provider || null, llmProvider: attempt.llmProvider || null, model: attempt.model || null,
+    provider: attempt.provider || null, llmProvider: usage?.modelRerouted ? null : usage?.modelProvider || attempt.llmProvider || null,
+    model: usage?.modelRerouted ? null : attempt.model || null,
     reasoningEffort: attempt.reasoningEffort || null, runtime: attempt.execution?.runtime ?? null,
     state: usage ? 'reported' : attempt.preflightOnly ? 'not-executed' : pending ? 'pending' : 'unknown',
+    costEstimate: usage?.estimate ?? null,
     usage: usage ? { source: usage.source, threadId: usage.threadId, turnId: usage.turnId, counts: usage.counts } : null };
 }
 
@@ -37,12 +39,16 @@ function summarizeAttemptPage(scope, id, page, limit) {
 }
 
 function usageTotals() {
-  return { coverage: { reported: 0, pending: 0, unknown: 0, 'not-executed': 0 },
+  return { coverage: { reported: 0, pending: 0, unknown: 0, 'not-executed': 0 }, estimatedCost: { estimated: 0, unknown: 0, sum: 0n },
     counts: Object.fromEntries(codexTokenFields.map(field => [field, { reported: 0, sum: 0n }])) };
 }
 
-function addUsage({ coverage, counts }, attempt) {
+function addUsage({ coverage, counts, estimatedCost }, attempt) {
   coverage[attempt.state]++;
+  if (attempt.costEstimate) {
+    estimatedCost.sum += BigInt(attempt.costEstimate.amountPicoUsd);
+    estimatedCost.estimated++;
+  } else if (['reported', 'unknown'].includes(attempt.state)) estimatedCost.unknown++;
   for (const field of codexTokenFields) {
     const amount = attempt.usage?.counts[field];
     if (!Number.isSafeInteger(amount) || amount < 0) continue;
@@ -51,12 +57,13 @@ function addUsage({ coverage, counts }, attempt) {
   }
 }
 
-function summarizeUsage({ coverage, counts }) {
+function summarizeUsage({ coverage, counts, estimatedCost }) {
   const summary = Object.fromEntries(codexTokenFields.map(field => {
     const { reported, sum } = counts[field];
     return [field, { reported, subtotal: reported > 0 ? sum.toString() : null }];
   }));
-  return { coverage, summary };
+  return { coverage, summary, estimatedCost: { currency: 'USD', estimated: estimatedCost.estimated, unknown: estimatedCost.unknown,
+    subtotalPicoUsd: estimatedCost.estimated ? estimatedCost.sum.toString() : null } };
 }
 
 const utcDayPattern = /^\d{4}-\d{2}-\d{2}$/;

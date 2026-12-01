@@ -42,7 +42,10 @@ export function normalizedReceiptUsage(ref, value) {
     value.runKey !== ref.runKey || ![value.threadId, value.turnId].every(id => typeof id === 'string' && id.length > 0 && id.length <= 256)) return null;
   const counts = codexTokenCounts(value.counts);
   if (counts.totalTokens === null) return null;
-  return { source: value.source, runKey: ref.runKey, threadId: value.threadId, turnId: value.turnId, counts };
+  const matchedChannel = value.servedModel === ref.model && typeof value.modelProvider === 'string' && value.modelProvider.length > 0 &&
+    value.modelProvider.length <= 200 && value.modelProvider === value.modelProvider.trim() && !/[\u0000-\u001f\u007f]/.test(value.modelProvider);
+  return { source: value.source, runKey: ref.runKey, threadId: value.threadId, turnId: value.turnId, counts,
+    ...(value.modelRerouted === true ? { modelRerouted: true } : matchedChannel ? { servedModel: ref.model, modelProvider: value.modelProvider } : {}) };
 }
 
 export class ExecutionReceipt {
@@ -130,7 +133,7 @@ export function readExecution(dataDir, attempt) {
     if (!Number.isFinite(Date.parse(value.finishedAt))) return unknownExecution('结束回执缺少有效完成时间', 'RECOVERY_CORRUPT');
     if (value.requestNotSent === true && (value.status !== 'stopped' || value.meteredUsage != null)) return unknownExecution('未派发回执含有冲突的执行证据', 'RECOVERY_CORRUPT');
     const usage = normalizedReceiptUsage(ref, value.meteredUsage);
-    const evidence = usage ? { meteredUsage: usage } : {};
+    const evidence = usage ? { meteredUsage: usage, ...(value.usageRate ? { usageRate: value.usageRate } : {}) } : {};
     if (value.status === 'completed') {
       const output = value.response?.output;
       const complete = ref.kind === 'probe' ? typeof output === 'string' && output.trim().length > 0 : output && typeof output === 'object' && !Array.isArray(output);
