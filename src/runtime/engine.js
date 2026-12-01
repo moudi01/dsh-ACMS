@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { assert, id, now, parseResult, digest, SYSTEM, OWNER, TERMINAL } from '../core/util.js';
-import { promptFor } from './prompt.js';
+import { prepareTaskPrompt } from './prompt.js';
 import { assertTaskReviewContextCurrent, prepareTaskReviewContext } from './review-context.js';
 import { verifyCollaboration } from './collaboration.js';
 import { assertManagerContextCurrent, managerTaskContext } from './manager-task-context.js';
@@ -661,7 +661,10 @@ export class Engine {
       this.adapter.assertTaskRouteCurrent?.(agent, preflight.selection);
       guardPreparation();
       const managerContext = managerIndex ? managerTaskContext(this.store, task) : null;
-      const prompt = promptFor(this.company, task, attempt, { modelContext, hostEvidence, taskReviewContext, managerContext: managerContext?.contract });
+      const pairedModel = preflight.selection?.chosen && this.store.get('externalModels', preflight.selection.chosen.provider);
+      const promptOptions = { modelContext, hostEvidence, taskReviewContext, managerContext: managerContext?.contract,
+        allowContinuation: pairedModel?.runtime === 'codex-app-server' && pairedModel.persistent === true };
+      const { text: prompt, continuation } = prepareTaskPrompt(this.company, task, attempt, promptOptions);
       let dispatchAccepted = false;
       const collaboration = task.workspace?.collaboration;
       const workHandoff = ['work', 'repair'].includes(task.kind) && collaboration?.handoff
@@ -703,8 +706,13 @@ export class Engine {
       });
       if (admission.denied || admission.quoteOnly) return;
       authorization = admission.authorization;
-      const onAccepted = () => this.store.transaction(() => {
+      const onAccepted = (taskPrompt) => this.store.transaction(() => {
         this.fenced();
+        if (continuation && typeof taskPrompt?.runKey === 'string') {
+          const saved = this.store.require('attempts', attempt.id);
+          assert(saved.execution?.runKey === taskPrompt.runKey, 'RECOVERY_IDENTITY', '任务提示回执的执行身份已变化');
+          this.store.put('attempts', { ...saved, taskPrompt, workHandoff: { ...saved.workHandoff, promptUtf8Bytes: taskPrompt.utf8Bytes } });
+        }
         const deliveredIds = [];
         for (const notificationId of attempt.notificationIds ?? []) {
           const notice = this.store.require('notifications', notificationId);
@@ -717,6 +725,17 @@ export class Engine {
         dispatchAccepted = true;
       });
       const input = { task, attempt, agent, routeSelection: preflight.selection, prompt, signal: controller.signal, assertCurrent, onAccepted };
+      if (continuation) {
+        input.continuation = continuation;
+        input.verifyPromptMaterials = () => verifyCollaboration(task.workspace);
+        input.assertPromptCurrent = () => {
+          const live = this.currentAttemptTask(attempt);
+          const fresh = prepareTaskPrompt(this.company, live, attempt, promptOptions);
+          assert(this.store.get('externalModels', pairedModel.id)?.revision === pairedModel.revision &&
+            fresh.text === prompt && fresh.continuation?.fingerprint === continuation?.fingerprint,
+            'ROUTE_PREFLIGHT_STALE', '任务合同、授权或材料已变化，需要用当前内容重新准备派发');
+        };
+      }
       const dispatchInput = () => {
         if (!taskReviewContext && !workHandoff && !managerContext) return input;
         this.store.transaction(() => {

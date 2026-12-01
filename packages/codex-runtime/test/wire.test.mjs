@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol';
+import { JsonRpcLineTransport, JsonRpcResponseError } from '@deepseek-ai/dsh-sdk-protocol';
 import { CodexAppServerWire } from '../lib/index.js';
 import { ThreadStore } from '../lib/store.js';
 
@@ -41,8 +41,8 @@ async function harness(t, options = {}) {
     clientRequests.push({ method, params });
     if (method === 'initialize') return { userAgent: 'isolated-mock-app-server' };
     if (method === 'thread/start' || method === 'thread/resume') {
-      await options.onOpening?.({ server, store, method, params });
-      return { thread: { id: options.previous ?? THREAD, ephemeral: false }, model: options.returnedModel ?? 'gpt-6-astra' };
+      const response = await options.onOpening?.({ server, store, method, params });
+      return response ?? { thread: { id: options.previous ?? THREAD, ephemeral: false }, model: options.returnedModel ?? 'gpt-6-astra' };
     }
     if (method === 'turn/start') {
       if (options.onTurn) await options.onTurn({ server, store, params });
@@ -80,6 +80,21 @@ async function harness(t, options = {}) {
 
 test('wire rejects a mismatched model before submitting a turn', async t => {
   await assert.rejects(harness(t, { returnedModel: 'foreign-model' }), /different model/);
+});
+
+test('ambiguous resume, missing prior receipt or a still-running turn cannot start a replacement', async t => {
+  for (const reason of ['ambiguous', 'unacknowledged', 'active']) {
+    const openings = [];
+    await assert.rejects(harness(t, { previous: THREAD, wire: { selectTaskText: () => 'full',
+      ...(reason !== 'unacknowledged' ? { beforeMissingThreadFallback: () => assert.fail('unsafe fallback') } : {}) },
+      onOpening({ method }) {
+        openings.push(method);
+        if (reason === 'active') return { thread: { id: THREAD, ephemeral: false, turns: [{ id: TURN, status: 'inProgress' }] } };
+        throw new JsonRpcResponseError(-32600, reason === 'ambiguous' ? 'failed to load configuration' : 'no rollout found for thread id ' + THREAD);
+      },
+    }), /failed to load configuration|no rollout found|active turn/);
+    assert.deepEqual(openings, ['thread/resume']);
+  }
 });
 
 test('rerouting affects pricing only for this turn and retains its reported tokens', async t => {

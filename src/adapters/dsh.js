@@ -298,7 +298,7 @@ export class DshAdapter {
         'ROUTE_PREFLIGHT_STALE', '已选费率或续用路线的可用性已变化，需要重新选路并预检');
     }
   }
-  async start({ task, attempt, agent, prompt, signal, onAccepted, routeSelection, assertCurrent }) {
+  async start({ task, attempt, agent, prompt, continuation, assertPromptCurrent, verifyPromptMaterials, signal, onAccepted, routeSelection, assertCurrent }) {
     const selection = routeSelection ?? await this.select(agent, { requirements: task.requirements, task });
     const beforeDispatch = () => {
       signal.throwIfAborted();
@@ -313,6 +313,12 @@ export class DshAdapter {
       this.recordRoute(attempt, selection, provider, null, reasoningEffort);
       const input = { mode: "task", attemptId: attempt.id, generation: attempt.taskGeneration, kind: task.kind, cwd: task.workspace.path, contextKey: attempt.contextKey, prompt, onAccepted, beforeDispatch };
       input.execution = this.paired.execution(provider.name, input);
+      if (continuation && input.execution.persistent && input.execution.runtime === 'codex-app-server') {
+        input.taskContinuation = { candidate: continuation, assertCurrent: assertPromptCurrent, verifyMaterials: verifyPromptMaterials,
+          entryVersion: attempt.environment?.runtime?.entryVersion,
+          routeVersion: attempt.environment?.runtime?.routeVersion, policyFingerprint: selection.policyFingerprint,
+          preferencesRevision: selection.preferencesRevision, chosen: selection.chosen.candidateId };
+      }
       // Commit the selected route and exact run/session keys before any launch.
       this.company.store.transaction(() => {
         const saved = this.company.store.require("attempts", attempt.id);
