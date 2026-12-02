@@ -3,6 +3,7 @@ import { contractVersion, deliveredWork, deliveryGeneration, taskContractVersion
 import { isApprovalPlanner, isCostPlanner } from '../core/plan-approval.js';
 import { costPlanBalance } from '../core/plan-cost-budget.js';
 import { managerTaskRow } from './manager-task-context.js';
+import { digest } from '../core/util.js';
 
 export const ARCHIVE_PROMPT_BYTES = 16 * 1024;
 function archivePromptProjection() {
@@ -28,6 +29,10 @@ function archivePromptProjection() {
 }
 
 export function promptFor(company, task, attempt, options = {}) {
+  return prepareTaskPrompt(company, task, attempt, options).text;
+}
+
+export function prepareTaskPrompt(company, task, attempt, options = {}) {
   const goal = company.store.require('goals', task.goalId); const agent = company.store.require('agents', attempt.agentId);
   const template = goal.templateSnapshot ?? company.store.get('templates', goal.templateId ?? 'base');
   const costPlanning = isCostPlanner(goal, task) ? costPlanBalance(company.store.require('goalCostBudgets', goal.id)) : null;
@@ -116,7 +121,22 @@ export function promptFor(company, task, attempt, options = {}) {
     : task.kind === 'review' ? `Independently inspect the delivered artifacts against the acceptance criteria. CONTRACT.review supplies current, version-bound host checks where available. You may cite a passing host result for the exact command and input without rerunning it in your sandbox. Report host evidence and your own observations separately. Host success does not decide the review or override independently observed defects. For a goal-level review, evaluate every listed target. Do not edit deliverables or implement fixes. Return {"outcome":"reviewed","decision":"approve" or "changes_requested","summary":"...","findings":["specific evidence"]}. Use changes_requested when evidence shows a product defect, even if another check is blocked by your environment. If necessary evidence is unavailable and your sandbox cannot obtain it, return {"outcome":"blocked","kind":"environment","reason":"specific missing evidence and environment restriction"}. ${reworkContract}`
     : `Do the actual work inside the isolated workspace. Return {"outcome":"completed","summary":"...","artifacts":[{"path":"relative/path","title":"..."}]}. Deliver actual files, not only a final message. Do not change the source project outside this workspace. Do not write ACMS metadata, policy, credentials or database. Do not spawn background processes that outlive this run. If division of work is needed, return {"outcome":"decomposed","tasks":[{"key":"...","title":"...","description":"...","acceptance":"...","dependencies":[]}]} instead of spawning unmanaged agents. If truly blocked, return {"outcome":"blocked","kind":"technical" or "human","reason":"...","question":"...","reversibleDefault":"optional safe default already used"}. Solve reversible decisions autonomously. Missing permissions or unique required material require a human interaction, not invented answers.`;
   const management = agent.role === 'manager' ? `To manage and receive actual results, return {"outcome":"managed","actionBatchId":"stable-purpose-v1","summary":"...","actions":[{"command":"agent.save","args":{"name":"Worker","role":"worker","grants":[],"temporary":true}},{"command":"task.create","args":{"goalId":"${goal.id}","parentId":"${task.id}","agentId":"$actions[0].id","title":"Concrete work","description":"...","acceptance":"..."}}]}. Use only commands in role.grants. Each batch must contain 1–10 actions. In the summary give the concrete reason for each new task or repeated review and reuse existing tasks when they meet the need. Supply dependencies directly in task.create using earlier action IDs when possible, or split larger changes into bounded continuation batches. Batch actions run atomically in order; a whole string $actions[0].id references an EARLIER action's returned ID. Do not invent IDs. ACMS commits the batch, automatically wakes you again, and supplies actual results in CONTRACT.managementResults. On that next turn use those IDs to finish your work and deliver files, or submit a different necessary batch (maximum four continuation turns). Reuse the SAME actionBatchId and identical actions on retries: this returns the same IDs without duplicate roles/tasks. Never resubmit committed work with a new ID. A failed batch has no effects; correct the reported error. agent.save may grant only your current effective permissions and the new role's ceiling; workers must have grants: []. Owner policy and new business goals cannot be changed. Select the execution provider/model authorized in your task; do not access ACMS database or credentials. CONTRACT.modelContext lists authorized candidates, their declared capabilities and the owner model preference order. Explicit bindings win; preferences never widen authorization; unknown capabilities must not be treated as supported.` : '';
-  return `ACMS_ATTEMPT_ID=${attempt.id}\nYou are working inside ACMS (Agent Company Management System). Follow the assigned scope and role. Do not create a new business goal or widen permissions. All scheduling and subagent creation is managed by ACMS. Output exactly one JSON object as your final answer, without a Markdown fence.\n${modes}\n${management}\nCONTRACT:\n${JSON.stringify(contract, null, 2)}`;
+  const instructions = `You are working inside ACMS (Agent Company Management System). Follow the assigned scope and role. Do not create a new business goal or widen permissions. All scheduling and subagent creation is managed by ACMS. Output exactly one JSON object as your final answer, without a Markdown fence.\n${modes}\n${management}`;
+  const text = `ACMS_ATTEMPT_ID=${attempt.id}\n${instructions}\nCONTRACT:\n${JSON.stringify(contract, null, 2)}`;
+  if (!options.allowContinuation || agent.role !== 'worker' || !['work', 'repair'].includes(task.kind) || !workHandoff?.history?.sha256) return { text };
+  // Only the fields explicitly carried on each continuation may vary. New contract
+  // fields and instruction changes invalidate every existing baseline by default.
+  const { attemptId, previousFeedback, userAnswer, changeNotifications, ownerConversation, collaboration: materials, ...fixed } = contract;
+  const { revision, handoff, ...materialRules } = materials;
+  const evidence = { revision, index: materials.index, indexSha256: collaboration.files?.['context.json'],
+    notes: materials.notes, notesSha256: collaboration.files?.['shared.md'], history: handoff.history };
+  if (!evidence.indexSha256 || !evidence.notesSha256) return { text };
+  const policy = company.policy(), project = company.store.require('projects', task.projectId);
+  return { text, continuation: { fingerprint: digest([instructions, fixed, materialRules, task.projectId, task.generation,
+    task.requirements, agent.revision, policy.allowedProjectRoots, policy.maxArtifactBytes, project.repoRoot,
+    project.mode, project.preparation, project.checks, evidence.notesSha256]), ownerConversation,
+    state: { attemptId, taskId: task.id, goalId: goal.id, goalContractVersion: contract.goal.contractVersion,
+      previousFeedback, userAnswer, changeNotifications, evidence } } };
 }
 
 function deliveryChecks(store, task) {

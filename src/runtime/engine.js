@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { assert, id, now, parseResult, digest, SYSTEM, OWNER, TERMINAL } from '../core/util.js';
-import { promptFor } from './prompt.js';
+import { prepareTaskPrompt } from './prompt.js';
 import { assertTaskReviewContextCurrent, prepareTaskReviewContext } from './review-context.js';
-import { verifyCollaboration } from './collaboration.js';
+import { verifyCollaboration, verifyDispatchCollaboration } from './collaboration.js';
 import { assertManagerContextCurrent, managerTaskContext } from './manager-task-context.js';
 import { selectionBlocked } from '../core/model-selection.js';
 import { acceptPlanFlow } from '../core/plan-ledger.js';
@@ -661,7 +661,10 @@ export class Engine {
       this.adapter.assertTaskRouteCurrent?.(agent, preflight.selection);
       guardPreparation();
       const managerContext = managerIndex ? managerTaskContext(this.store, task) : null;
-      const prompt = promptFor(this.company, task, attempt, { modelContext, hostEvidence, taskReviewContext, managerContext: managerContext?.contract });
+      const pairedModel = preflight.selection?.chosen && this.store.get('externalModels', preflight.selection.chosen.provider);
+      const promptOptions = { modelContext, hostEvidence, taskReviewContext, managerContext: managerContext?.contract,
+        allowContinuation: pairedModel?.runtime === 'codex-app-server' && pairedModel.persistent === true };
+      const { text: prompt, continuation } = prepareTaskPrompt(this.company, task, attempt, promptOptions);
       let dispatchAccepted = false;
       const collaboration = task.workspace?.collaboration;
       const workHandoff = ['work', 'repair'].includes(task.kind) && collaboration?.handoff
@@ -703,8 +706,13 @@ export class Engine {
       });
       if (admission.denied || admission.quoteOnly) return;
       authorization = admission.authorization;
-      const onAccepted = () => this.store.transaction(() => {
+      const onAccepted = (taskPrompt) => this.store.transaction(() => {
         this.fenced();
+        if (continuation && typeof taskPrompt?.runKey === 'string') {
+          const saved = this.store.require('attempts', attempt.id);
+          assert(saved.execution?.runKey === taskPrompt.runKey, 'RECOVERY_IDENTITY', '任务提示回执的执行身份已变化');
+          this.store.put('attempts', { ...saved, taskPrompt, workHandoff: { ...saved.workHandoff, promptUtf8Bytes: taskPrompt.utf8Bytes } });
+        }
         const deliveredIds = [];
         for (const notificationId of attempt.notificationIds ?? []) {
           const notice = this.store.require('notifications', notificationId);
@@ -717,6 +725,17 @@ export class Engine {
         dispatchAccepted = true;
       });
       const input = { task, attempt, agent, routeSelection: preflight.selection, prompt, signal: controller.signal, assertCurrent, onAccepted };
+      if (continuation) {
+        input.continuation = continuation;
+        input.verifyPromptMaterials = () => verifyDispatchCollaboration(task.workspace);
+        input.assertPromptCurrent = () => {
+          const live = this.currentAttemptTask(attempt);
+          const fresh = prepareTaskPrompt(this.company, live, attempt, promptOptions);
+          assert(this.store.get('externalModels', pairedModel.id)?.revision === pairedModel.revision &&
+            fresh.text === prompt && fresh.continuation?.fingerprint === continuation?.fingerprint,
+            'ROUTE_PREFLIGHT_STALE', '任务合同、授权或材料已变化，需要用当前内容重新准备派发');
+        };
+      }
       const dispatchInput = () => {
         if (!taskReviewContext && !workHandoff && !managerContext) return input;
         this.store.transaction(() => {
@@ -1216,7 +1235,7 @@ export class Engine {
       }
       const previousAttempts = attempt.preparingHost ? task.attempts : Math.max(0, task.attempts - 1);
       const failure = !aborted && !error.cleanupUncertain && !error.recoveryRequired && classifyEnvironment(error, preparingWorkspace ? 'workspace' : null);
-      const staleDispatch = ['ROUTE_PREFLIGHT_STALE', 'PREPARATION_CHANGED', 'MANAGER_CONTEXT_STALE'].includes(error.code);
+      const staleDispatch = ['ROUTE_PREFLIGHT_STALE', 'PREPARATION_CHANGED', 'MANAGER_CONTEXT_STALE', 'DISPATCH_MATERIALS_STALE'].includes(error.code);
       const keepDeferred = !!attempt.deferredReplayAt && (stopped === 'paused' || this.closing);
       // Replay owns no new model process. Keep its payload and command identity
       // until the host check can be reconciled with its own receipt.
@@ -1229,6 +1248,12 @@ export class Engine {
         // dispose retains cleanupPending; reconciliation must precede any retry.
         this.store.put('tasks', { ...task, status: 'reconciling', resumeOnStart: false, feedback: `${error.code}: ${error.message}`, retryAt: null });
         this.store.event('attempt.failed', attempt.id, { taskId: task.id, code: error.code, message: error.message, retry: false }, SYSTEM);
+        return;
+      }
+      if (!stopped && !this.closing && error.code === 'CODEX_THREAD_UNSETTLED') {
+        this.store.put('tasks', { ...task, attempts: previousAttempts });
+        this.block(task, 'human', '配对 Codex 的原任务线程仍在运行或未确认空闲，本次派发已停止。',
+          `请核对配对端的原任务线程 ${error.threadId}，并在其空闲后恢复此任务。`);
         return;
       }
       if (!stopped && !this.closing && error.code !== 'GOAL_RUNTIME_BUDGET' && this.refreshCoordinationAttempt(task, attempt)) return;
@@ -1270,7 +1295,8 @@ export class Engine {
           }
         }
         this.store.put('tasks', { ...task, status: 'ready', retryAt: null, attempts: previousAttempts });
-        this.store.event(error.code === 'MANAGER_CONTEXT_STALE' ? 'attempt.manager_context.recheck' : 'attempt.route.recheck', attempt.id, { taskId: task.id }, SYSTEM);
+        const event = { MANAGER_CONTEXT_STALE: 'attempt.manager_context.recheck', DISPATCH_MATERIALS_STALE: 'attempt.materials.recheck' };
+        this.store.event(event[error.code] ?? 'attempt.route.recheck', attempt.id, { taskId: task.id }, SYSTEM);
         return;
       }
       if (error.code === 'REVIEW_EVIDENCE_UNAVAILABLE' && !aborted && !stopped && !this.closing) {

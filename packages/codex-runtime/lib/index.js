@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { brandString } from "@deepseek-ai/dsh-brand";
-import { JsonRpcLineTransport } from "@deepseek-ai/dsh-sdk-protocol";
+import { JsonRpcLineTransport, JsonRpcResponseError } from "@deepseek-ai/dsh-sdk-protocol";
 import { CodexTurnUsage } from "./turn-usage.js";
 //#region lib/types/wire.js
 /**
@@ -179,6 +179,7 @@ var CodexAppServerWire = class {
 					return;
 				}
 				if (this.threadId && notificationThread && notificationThread !== this.threadId) return;
+				if (this.observeBeforeTaskSubmit(method, params)) return;
 				this.store.record(method, params);
 				this.options.onNotification?.(method, params);
 				this.handleNotification(method, params);
@@ -226,32 +227,92 @@ var CodexAppServerWire = class {
 	* @param signal - unpublished-start cancellation.
 	*/
 	async startThread(cwd, signal) {
-    const previous = this.store.summary.threadId;
-    const method = previous ? "thread/resume" : "thread/start";
+    const storedThreadId = this.store.summary.threadId;
+    let previous = storedThreadId;
     const params = {
-      cwd, ...(previous ? { threadId: previous } : { ephemeral: false }),
+      cwd,
       model: this.model, ...THREAD_PERMISSION_PARAMS[this.permissionMode],
       ...(this.permissionMode.startsWith('acms-') ? { config: { 'features.multi_agent': false, 'sandbox_workspace_write.writable_roots': [] } } : {})
     };
-    this.store.record("provider/threadOpening", { method, threadId: previous ?? null });
-    const response = object(await this.guarded(this.transport.request(method, params, signal), signal), method + " response");
+    const open = async (threadId) => {
+      const method = threadId ? "thread/resume" : "thread/start";
+      this.store.record("provider/threadOpening", { method, threadId: threadId ?? null });
+      return object(await this.guarded(this.transport.request(method, { ...params, ...(threadId ? { threadId } : { ephemeral: false }) }, signal), signal), method + " response");
+    };
+    let response;
+    try { response = await open(previous); }
+    catch (error) {
+      // A typed response naming this exact settled thread proves that the
+      // resume handshake failed before any turn. Transport failures are ambiguous.
+      if (!previous || !this.options.beforeMissingThreadFallback || !(error instanceof JsonRpcResponseError) ||
+          error.code !== -32600 || ![`no rollout found for thread id ${previous}`, `thread not found: ${previous}`].includes(error.message)) throw error;
+      this.options.beforeMissingThreadFallback();
+      previous = null;
+      response = await open(null);
+    }
+    const method = previous ? "thread/resume" : "thread/start";
     const thread = object(response.thread, method + " thread");
     const id = string(thread.id, method + " thread id");
     if (response.model !== undefined && response.model !== this.model) throw new Error("codex-runtime: server returned a different model");
     if (thread.ephemeral === true) throw new Error("codex-runtime: server returned an ephemeral thread");
     if (previous && id !== previous) throw new Error("codex-runtime: resume returned a different thread id");
+    if (!previous && storedThreadId === id) throw new Error("codex-runtime: replacement reused the missing thread id");
     this.threadId = id;
+    this.resumedTask = Boolean(previous && this.options.selectTaskText);
+    this.taskThreadStatus = thread.status;
+    if (this.resumedTask) this.assertTaskThreadIdle(Array.isArray(thread.turns) && thread.turns.some(turn => turn?.status === 'inProgress'));
     this.threadRoute = { threadId: id, model: response.model, modelProvider: response.modelProvider, serviceTier: response.serviceTier };
+    if (this.options.selectTaskText) this.taskHandshake = {
+      ...this.threadRoute, resumed: Boolean(previous), durable: thread.ephemeral === false, threadStatus: thread.status?.type,
+      turns: Array.isArray(thread.turns) ? thread.turns : null,
+      cwd: response.cwd, approvalPolicy: response.approvalPolicy, sandbox: response.sandbox, reasoningEffort: response.reasoningEffort,
+    };
+    this.openBeforeSubmit = new Set();
     this.usage.open(id, Boolean(previous));
     for (const notification of this.earlyThreadNotifications.splice(0)) {
       const notificationThread = notification.params?.threadId ?? notification.params?.thread?.id;
       if (notificationThread !== id) continue;
+      if (this.observeBeforeTaskSubmit(notification.method, notification.params)) continue;
       this.store.record(notification.method, notification.params);
       this.handleNotification(notification.method, notification.params);
     }
+    if (this.options.verifyTaskEntry) await this.options.verifyTaskEntry();
     this.store.update({ threadId: id, model: response.model ?? this.model, cwd, resumed: Boolean(previous) });
     await this.store.publish(signal);
     this.store.record("provider/threadReady", { threadId: id, resumed: Boolean(previous) });
+  }
+
+  assertTaskThreadIdle(activeTurn = false) {
+    if (!activeTurn && (this.taskThreadStatus === undefined || this.taskThreadStatus?.type === 'idle')) return;
+    const error = Object.assign(new Error("codex-runtime: resumed task thread is not idle or has an active turn"),
+      { code: 'CODEX_THREAD_UNSETTLED', threadId: this.threadId });
+    this.options.onUnsettledThread?.(error);
+    throw error;
+  }
+
+  observeBeforeTaskSubmit(method, params) {
+    if (!this.resumedTask || !this.taskHandshake || this.usage.started || (params?.threadId ?? params?.thread?.id) !== this.threadId) return false;
+    const turnId = params.turnId ?? params.turn?.id;
+    if (method === 'thread/status/changed') {
+      this.taskThreadStatus = params.status ?? null;
+      if (this.taskThreadStatus?.type === 'idle') return false;
+    } else if (method === 'thread/tokenUsage/updated') {
+      // The resume handshake can replay the last turn's metering watermark.
+      // A different turn is new evidence even if no item event accompanied it.
+      if (turnId !== this.taskHandshake.turns?.at(-1)?.id) this.taskHandshake.turns = null;
+      return false;
+    }
+    // Never revive a stale transcript when the transport later reports idle.
+    // The selector will build a full prompt and its receipt from the same choice.
+    this.taskHandshake.turns = null;
+    if (method === 'thread/started' && params.thread?.status) {
+      this.taskThreadStatus = params.thread.status;
+      for (const turn of params.thread.turns ?? []) if (turn?.status === 'inProgress') this.openBeforeSubmit.add(turn.id);
+    }
+    if (method === 'turn/started' || method === 'item/started' || method.endsWith('/delta')) this.openBeforeSubmit.add(turnId);
+    if (method === 'turn/completed' && ['completed', 'failed', 'interrupted'].includes(params.turn?.status)) this.openBeforeSubmit.delete(turnId);
+    this.store.record('provider/threadChangedBeforeTurn', { method, threadId: this.threadId, turnId: turnId ?? null });
+    return true; // These messages/tools belong to the other turn.
   }
 	/**
 	* Submit the one text-only task and wait for this thread/turn's authoritative
@@ -265,10 +326,13 @@ var CodexAppServerWire = class {
 		this.turnCompleted = completion;
 		const threadId = this.threadId;
 		try {
+			if (this.resumedTask) this.assertTaskThreadIdle(this.openBeforeSubmit.size > 0);
+			const taskText = this.options.selectTaskText?.(this.taskHandshake);
+			if (taskText !== undefined && typeof taskText !== 'string') throw new Error('codex-runtime: task prompt selection must return text synchronously');
 			const request = {
 				threadId,
 				...(this.options.reasoningEffort ? { effort: this.options.reasoningEffort } : {}),
-				input: texts.map((text) => ({
+				input: (taskText === undefined ? texts : [taskText]).map((text) => ({
 					type: "text",
 					text,
 					text_elements: []
@@ -276,6 +340,7 @@ var CodexAppServerWire = class {
 			};
 			this.options.beforeTurn?.(this.threadRoute);
 			this.usage.begin();
+			this.taskHandshake = undefined;
 			const writeStarted = Date.now();
 			// JsonRpcLineTransport submits the frame synchronously and returns the pending reply.
 			const reply = this.transport.request("turn/start", request, signal);
@@ -287,7 +352,7 @@ var CodexAppServerWire = class {
           turns: (this.store.summary.turns ?? 0) + 1, startedAt: new Date().toISOString(), toolCalls: 0, turnTokenUsage: null });
       }
       this.store.record("provider/turnAccepted", { threadId: this.threadId, turnId: this.turnId });
-      this.options.onAccepted?.();
+      this.options.onAccepted?.({ threadId: this.threadId, turnId: this.turnId });
 		} catch (error) {
 			this.recordFailure({
 				stage: "turn-start",

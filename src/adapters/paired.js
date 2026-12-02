@@ -6,6 +6,7 @@ import { assert, digest, OWNER, parseResult } from '../core/util.js';
 import { parsePairedResult } from './paired-result.mjs';
 import { ThreadStore } from '../../packages/codex-runtime/lib/store.js';
 import { executionIdentity, ExecutionReceipt, assertNoUnknownRuns, readExecution } from '../runtime/execution-receipt.js';
+import { priorTaskPrompt, selectTaskPrompt } from '../runtime/codex-task-prompt.js';
 import { captureCodexUsageRate } from '../runtime/codex-usage-cost.js';
 import { environmentFailure, fileIdentity, programIdentity } from '../runtime/preflight.js';
 
@@ -209,15 +210,36 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
       catch (error) { dispatchError = error; throw error; }
     };
     try {
+      const taskPrompt = input.taskContinuation;
+      const prior = taskPrompt && priorTaskPrompt(this.store, this.dataDir, store.summary, input.execution, taskPrompt.candidate);
+      let selected;
       store.update({ attemptId: input.attemptId, executionIdentity: input.execution, status: 'starting', terminalResult: null, lastSnippet: '', toolCalls: 0, turnTokenUsage: null });
       run.handle = await startCodexRun({ prompt: [{ type: 'text', text: input.prompt }], signal }, {
         argv: [model.command, ...model.args], cwd: input.cwd, model: model.model, reasoningEffort: model.reasoningEffort,
         permissionMode: 'acms-workspace', store, spawn: spec => this.ownedProcess({ ...spec, runMs: this.company.policy().turnTimeoutMs }, { spawn: this.spawn, cleanupMs: this.cleanupMs, signal, beforeStart: beforeDispatch }), env: { ELECTRON_RUN_AS_NODE: '1' },
         disposeGraceMs: 5000, startupTimeoutMs: 60000, turnTimeoutMs: this.company.policy().turnTimeoutMs,
-        onAccepted: input.onAccepted,
+        beforeMissingThreadFallback: prior && beforeDispatch,
+        onUnsettledThread: error => { dispatchError = error; },
+        verifyTaskEntry: taskPrompt?.entryVersion && (async () => {
+          try {
+            assert((await this.inspectEntry(model.id)).entryVersion === taskPrompt.entryVersion,
+              'ROUTE_PREFLIGHT_STALE', '配对执行入口已变化，需要重新预检');
+          } catch (error) { dispatchError = error; throw error; }
+        }),
+        selectTaskText: taskPrompt && (handshake => {
+          const { entryVersion, routeVersion, policyFingerprint, preferencesRevision, chosen } = taskPrompt;
+          selected = selectTaskPrompt(input.prompt, taskPrompt.candidate, prior, input.execution,
+            { model, cwd: input.cwd, entryVersion, routeVersion, policyFingerprint, preferencesRevision, chosen }, handshake);
+          return selected.text;
+        }),
+        onAccepted: ({ turnId }) => input.onAccepted?.(selected?.accepted(turnId)),
         beforeTurn: route => {
           const usageRate = captureCodexUsageRate(this.dataDir, input.execution, route);
           if (usageRate) receipt.update({ usageRate });
+          try {
+            taskPrompt?.verifyMaterials();
+            taskPrompt?.assertCurrent();
+          } catch (error) { dispatchError = error; throw error; }
           beforeDispatch();
           input.onDispatch();
         },

@@ -1,4 +1,4 @@
-import { promises as fs } from 'node:fs';
+import { promises as fs, lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { assert, digest } from '../core/util.js';
@@ -258,16 +258,39 @@ export async function syncCollaboration(company, project, task, workspace) {
     ...(compact ? { handoff: compact.metadata } : {}) } };
 }
 
+function collaborationFiles(workspace) {
+  return Object.entries(workspace.collaboration?.files ?? {}).map(([file, expected]) => {
+    assert(/^[a-f0-9]{64}$/.test(expected) && (['context.json', 'shared.md', 'README.md', LEGACY_HISTORY].includes(file) ||
+      file === historyFilename(expected)), 'COLLABORATION_PATH', '无效协作文件路径或摘要');
+    return [file, expected];
+  });
+}
+
 export async function verifyCollaboration(workspace) {
-  const files = Object.entries(workspace.collaboration?.files ?? {});
+  const files = collaborationFiles(workspace);
   if (!files.length) return;
   const folder = await workspaceFolder(workspace, false);
   for (const [file, expected] of files) {
-    assert(/^[a-f0-9]{64}$/.test(expected) && (['context.json', 'shared.md', 'README.md', LEGACY_HISTORY].includes(file) ||
-      file === historyFilename(expected)), 'COLLABORATION_PATH', '无效协作文件路径或摘要');
     const filename = path.join(folder, file);
     assert(await regular(filename) && hash(await fs.readFile(filename)) === expected,
       'COLLABORATION_CHANGED', '固定协作上下文缺失或已修改，请恢复原版本');
+  }
+}
+
+// Only the paid submit boundary uses synchronous I/O. After this check the
+// same JS turn runs the final authorization/time gate and writes turn/start.
+export function verifyDispatchCollaboration(workspace) {
+  const files = collaborationFiles(workspace);
+  const folder = path.join(workspace.path, '.acms');
+  for (const dir of [workspace.path, folder]) {
+    const stat = lstatSync(dir, { throwIfNoEntry: false });
+    assert(stat?.isDirectory() && !stat.isSymbolicLink(), 'DISPATCH_MATERIALS_STALE', '固定协作目录缺失或已重定向');
+  }
+  for (const [file, expected] of files) {
+    const filename = path.join(folder, file);
+    const stat = lstatSync(filename, { throwIfNoEntry: false });
+    assert(stat?.isFile() && !stat.isSymbolicLink() && hash(readFileSync(filename)) === expected,
+      'DISPATCH_MATERIALS_STALE', '提交前固定协作上下文缺失或已修改，需要重新准备');
   }
 }
 
