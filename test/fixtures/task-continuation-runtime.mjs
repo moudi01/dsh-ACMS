@@ -55,6 +55,21 @@ if (protocol === 'runner') {
       reply({ model: p.model, modelProvider: 'fixture-channel', cwd, sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
         approvalPolicy: 'never', reasoningEffort: 'high', serviceTier: null, thread: { id: threadId, ephemeral: false, status, turns } });
       if (req.method === 'thread/resume' && behavior === 'active-after-resume') notes('thread/status/changed', { threadId, status: active });
+      if (req.method === 'thread/resume' && behavior === 'compaction-only') {
+        notes('item/completed', { threadId, turnId: last.turnId, item: { type: 'contextCompaction', id: 'late-compaction' } });
+        notes('thread/status/changed', { threadId, status: { type: 'idle' } });
+      }
+      if (req.method === 'thread/resume' && ['history-cycle', 'active-unfinished', 'foreign-cycle'].includes(behavior)) {
+        const target = behavior === 'foreign-cycle' ? 'unrelated-thread' : threadId;
+        const turn = { id: 'intervening-turn', status: 'inProgress' };
+        if (behavior !== 'active-unfinished') notes('thread/status/changed', { threadId: target, status: active });
+        notes('turn/started', { threadId: target, turn });
+        if (behavior !== 'active-unfinished') {
+          notes('item/completed', { threadId: target, turnId: turn.id, item: { type: 'contextCompaction', id: 'compaction' } });
+          notes('turn/completed', { threadId: target, turn: { ...turn, status: 'completed' } });
+          notes('thread/status/changed', { threadId: target, status: { type: 'idle' } });
+        }
+      }
     }
     if (req.method === 'turn/start') {
       const history = calls().filter(row => row.method === 'turn/start'), turnId = 'turn-' + (history.length + 1);

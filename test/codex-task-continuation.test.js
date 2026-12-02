@@ -25,7 +25,8 @@ const adapterFor = (company, dataDir) => new DshAdapter({ get: () => null, subag
 const readLog = async file => (await readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
 
 for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-contract', 'capability-change', 'legacy-receipt',
-  'changed-material', 'late-material', 'summary-view', 'active-completed', 'active-empty', 'active-after-resume']) {
+  'changed-material', 'late-material', 'summary-view', 'active-completed', 'active-empty', 'active-after-resume',
+  'history-cycle', 'compaction-only', 'active-unfinished', 'foreign-cycle']) {
   test(`worker resumes after an owner material gate and host restart: ${behavior}`, { skip: process.platform !== 'win32' }, async t => {
     const f = await fixture(t), log = path.join(f.root, 'actual-requests.jsonl');
     const runner = behavior === 'runner';
@@ -131,6 +132,7 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
       } else {
         assert.deepEqual(sent.map(row => row.effort), ['high', behavior === 'capability-change' ? 'medium' : 'high']);
         assert.equal(attempts[1].taskPrompt.utf8Bytes, bytes[1]);
+        assert.equal(attempts[1].workHandoff.promptUtf8Bytes, bytes[1]);
         assert.equal(attempts[1].taskPrompt.sha256, digest(two.text));
         assert.equal(attempts[1].taskPrompt.evidence.indexSha256, two.indexSha256);
         assert.equal(store.require('conversationMessages', latestOwnerMessage.id).attemptId, attempts[1].id);
@@ -140,12 +142,13 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
           assert.equal(attempts[0].taskPrompt.utf8Bytes, bytes[0]);
           assert.equal(attempts[0].taskPrompt.sha256, digest(one.text));
         }
-        assert.equal(attempts[1].taskPrompt.mode, behavior === 'retained' ? 'delta' : 'full');
+        const retained = behavior === 'retained' || behavior === 'foreign-cycle';
+        assert.equal(attempts[1].taskPrompt.mode, retained ? 'delta' : 'full');
         const openings = ['thread/start', behavior === 'edited-contract' ? 'thread/start' : 'thread/resume'];
         if (behavior === 'missing') openings.push('thread/start');
         if (materialChanged) openings.push('thread/resume');
         assert.deepEqual(logRows.filter(r => !r.text).map(r => r.method), openings);
-        if (behavior === 'retained') {
+        if (retained) {
           const delta = JSON.parse(two.text.split('\nCONTINUATION:\n')[1]);
           assert.equal(delta.baseline.sha256, digest(one.text)); assert.equal(delta.taskId, task.id);
           assert.equal(two.text.includes(oldMessage) || two.text.includes(acceptance), false);
@@ -157,6 +160,8 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
           assert.ok(!history.includes(oldMessage) && !history.includes(newMessage));
         } else {
           assert.ok(two.text.includes(oldMessage)); assert.ok(two.text.includes(acceptance));
+          assert.equal(attempts[1].taskPrompt.baseline, undefined);
+          assert.ok(attempts[1].taskPrompt.ownerDeliveries.every(proof => proof.turnId === two.turnId && proof.sha256 === digest(two.text)));
           assert.equal(two.threadId === one.threadId, !['missing', 'edited-contract'].includes(behavior));
           if (behavior === 'edited-contract') assert.ok(two.text.includes('新增所有者验收条款。'));
         }

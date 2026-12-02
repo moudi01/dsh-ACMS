@@ -220,12 +220,14 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
         disposeGraceMs: 5000, startupTimeoutMs: 60000, turnTimeoutMs: this.company.policy().turnTimeoutMs,
         beforeMissingThreadFallback: prior && beforeDispatch,
         onUnsettledThread: error => { dispatchError = error; },
-        selectTaskText: taskPrompt && (async handshake => {
-          const { entryVersion, routeVersion, policyFingerprint, preferencesRevision, chosen } = taskPrompt;
+        verifyTaskEntry: taskPrompt?.entryVersion && (async () => {
           try {
-            if (entryVersion) assert((await this.inspectEntry(model.id)).entryVersion === entryVersion,
+            assert((await this.inspectEntry(model.id)).entryVersion === taskPrompt.entryVersion,
               'ROUTE_PREFLIGHT_STALE', '配对执行入口已变化，需要重新预检');
           } catch (error) { dispatchError = error; throw error; }
+        }),
+        selectTaskText: taskPrompt && (handshake => {
+          const { entryVersion, routeVersion, policyFingerprint, preferencesRevision, chosen } = taskPrompt;
           selected = selectTaskPrompt(input.prompt, taskPrompt.candidate, prior, input.execution,
             { model, cwd: input.cwd, entryVersion, routeVersion, policyFingerprint, preferencesRevision, chosen }, handshake);
           return selected.text;

@@ -18,6 +18,8 @@
 
 增量派发需要恢复线程明确为 `idle`。线程处于活动状态、等待用户或批准、尚未加载或发生系统错误时，任务进入核对等待，所有者消息与变更通知继续排队。只有完整的轮次历史可用于核对合同。协议规定 `itemsView` 省略时默认为 `full`。`summary` 或 `notLoaded` 会触发完整合同。提交前宿主同步复核工作区交接字节、授权和剩余额度。期间材料变化会重新准备本次派发。[Codex 0.166.0 恢复线程协议](https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/app-server-protocol/schema/json/v2/ThreadResumeResponse.json)
 
+握手后到提交前，宿主继续观察同一线程的通知。期间如果有其他轮次或上下文压缩，线程重新空闲后发送当前完整合同。还有未结束轮次时，所有者指令保持待送达。
+
 确认旧执行已经收尾且服务明确答复指定线程不存在时，宿主可新建线程。此过程只有一次 `turn/start`。进程或回执未核实时仍使用既有执行核对机制。收到 `turn/start` 确认后，所有者可在 `GET /api/acms/task-attempts?taskId=…` 查看 `attempt.taskPrompt`。其 `format` 为 `acms-task-prompt/1`，记录完整或增量模式、执行与线程标识、提示 SHA-256、实际 UTF-8 字节和本次材料引用。增量记录还保留完整合同的执行、轮次及摘要。此时 `workHandoff.promptUtf8Bytes` 同步为实发值。
 
 `node --test test/codex-task-continuation.test.js` 可复跑 Windows 离线协议对照。使用相同模型及 high 思考深度、40 条既有记录和同一验收条件。第一轮等待所有者补充材料，期间暂停任务，再由新宿主读取原数据库继续。逐次统计 runner 请求或 `turn/start` 的文本内容，路径长度会影响字节数。

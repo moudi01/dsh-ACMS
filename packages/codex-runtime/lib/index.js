@@ -179,6 +179,7 @@ var CodexAppServerWire = class {
 					return;
 				}
 				if (this.threadId && notificationThread && notificationThread !== this.threadId) return;
+				if (this.observeBeforeTaskSubmit(method, params)) return;
 				this.store.record(method, params);
 				this.options.onNotification?.(method, params);
 				this.handleNotification(method, params);
@@ -261,17 +262,21 @@ var CodexAppServerWire = class {
     this.taskThreadStatus = thread.status;
     if (this.resumedTask) this.assertTaskThreadIdle(Array.isArray(thread.turns) && thread.turns.some(turn => turn?.status === 'inProgress'));
     this.threadRoute = { threadId: id, model: response.model, modelProvider: response.modelProvider, serviceTier: response.serviceTier };
+    if (this.options.selectTaskText) this.taskHandshake = {
+      ...this.threadRoute, resumed: Boolean(previous), durable: thread.ephemeral === false, threadStatus: thread.status?.type,
+      turns: Array.isArray(thread.turns) ? thread.turns : null,
+      cwd: response.cwd, approvalPolicy: response.approvalPolicy, sandbox: response.sandbox, reasoningEffort: response.reasoningEffort,
+    };
+    this.openBeforeSubmit = new Set();
     this.usage.open(id, Boolean(previous));
     for (const notification of this.earlyThreadNotifications.splice(0)) {
       const notificationThread = notification.params?.threadId ?? notification.params?.thread?.id;
       if (notificationThread !== id) continue;
+      if (this.observeBeforeTaskSubmit(notification.method, notification.params)) continue;
       this.store.record(notification.method, notification.params);
       this.handleNotification(notification.method, notification.params);
     }
-    if (this.options.selectTaskText) this.selectedTaskText = await this.options.selectTaskText({
-      ...this.threadRoute, resumed: Boolean(previous), durable: thread.ephemeral === false, threadStatus: thread.status?.type, turns: thread.turns,
-      cwd: response.cwd, approvalPolicy: response.approvalPolicy, sandbox: response.sandbox, reasoningEffort: response.reasoningEffort,
-    });
+    if (this.options.verifyTaskEntry) await this.options.verifyTaskEntry();
     this.store.update({ threadId: id, model: response.model ?? this.model, cwd, resumed: Boolean(previous) });
     await this.store.publish(signal);
     this.store.record("provider/threadReady", { threadId: id, resumed: Boolean(previous) });
@@ -283,6 +288,31 @@ var CodexAppServerWire = class {
       { code: 'CODEX_THREAD_UNSETTLED', threadId: this.threadId });
     this.options.onUnsettledThread?.(error);
     throw error;
+  }
+
+  observeBeforeTaskSubmit(method, params) {
+    if (!this.resumedTask || !this.taskHandshake || this.usage.started || (params?.threadId ?? params?.thread?.id) !== this.threadId) return false;
+    const turnId = params.turnId ?? params.turn?.id;
+    if (method === 'thread/status/changed') {
+      this.taskThreadStatus = params.status ?? null;
+      if (this.taskThreadStatus?.type === 'idle') return false;
+    } else if (method === 'thread/tokenUsage/updated') {
+      // The resume handshake can replay the last turn's metering watermark.
+      // A different turn is new evidence even if no item event accompanied it.
+      if (turnId !== this.taskHandshake.turns?.at(-1)?.id) this.taskHandshake.turns = null;
+      return false;
+    }
+    // Never revive a stale transcript when the transport later reports idle.
+    // The selector will build a full prompt and its receipt from the same choice.
+    this.taskHandshake.turns = null;
+    if (method === 'thread/started' && params.thread?.status) {
+      this.taskThreadStatus = params.thread.status;
+      for (const turn of params.thread.turns ?? []) if (turn?.status === 'inProgress') this.openBeforeSubmit.add(turn.id);
+    }
+    if (method === 'turn/started' || method === 'item/started' || method.endsWith('/delta')) this.openBeforeSubmit.add(turnId);
+    if (method === 'turn/completed' && ['completed', 'failed', 'interrupted'].includes(params.turn?.status)) this.openBeforeSubmit.delete(turnId);
+    this.store.record('provider/threadChangedBeforeTurn', { method, threadId: this.threadId, turnId: turnId ?? null });
+    return true; // These messages/tools belong to the other turn.
   }
 	/**
 	* Submit the one text-only task and wait for this thread/turn's authoritative
@@ -296,18 +326,21 @@ var CodexAppServerWire = class {
 		this.turnCompleted = completion;
 		const threadId = this.threadId;
 		try {
+			if (this.resumedTask) this.assertTaskThreadIdle(this.openBeforeSubmit.size > 0);
+			const taskText = this.options.selectTaskText?.(this.taskHandshake);
+			if (taskText !== undefined && typeof taskText !== 'string') throw new Error('codex-runtime: task prompt selection must return text synchronously');
 			const request = {
 				threadId,
 				...(this.options.reasoningEffort ? { effort: this.options.reasoningEffort } : {}),
-				input: (this.selectedTaskText === undefined ? texts : [this.selectedTaskText]).map((text) => ({
+				input: (taskText === undefined ? texts : [taskText]).map((text) => ({
 					type: "text",
 					text,
 					text_elements: []
 				}))
 			};
-			if (this.resumedTask) this.assertTaskThreadIdle();
 			this.options.beforeTurn?.(this.threadRoute);
 			this.usage.begin();
+			this.taskHandshake = undefined;
 			const writeStarted = Date.now();
 			// JsonRpcLineTransport submits the frame synchronously and returns the pending reply.
 			const reply = this.transport.request("turn/start", request, signal);
@@ -560,9 +593,6 @@ var CodexAppServerWire = class {
 		}
 	}
 	handleNotification(method, params, order) {
-    if (method === 'thread/status/changed' && this.resumedTask && !this.usage.started && params.threadId === this.threadId) {
-      this.taskThreadStatus = params.status ?? null;
-    }
 		if (method === 'model/rerouted' && this.turnCompleted && !this.terminalObserved && params?.threadId === this.threadId) {
 			if (this.turnId === undefined && this.earlyRerouteCount++ < 64) this.earlyTurnNotifications.push({ method, params });
 			else if (!this.turnId || !params.turnId) this.markModelRerouted('uncertain');
