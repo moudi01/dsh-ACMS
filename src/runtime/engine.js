@@ -1410,7 +1410,8 @@ export class Engine {
       // Preserve cancellation across disposal and host interruption.
       const pendingStop = stopped === 'cancelled' && (task.kind === 'review' || task.origin?.kind === 'timebox') ? stopped : null;
       this.store.put('tasks', { ...task, status: stopped ?? (this.closing ? 'paused' : retry ? 'ready' : 'failed'), resumeOnStart: this.closing && !stopped, stopRequested: pendingStop, feedback: `${error.code ?? 'EXECUTION_FAILED'}: ${error.message}`, retryAt: retry ? Date.now() + 1000 * task.attempts : null });
-      this.store.event('attempt.failed', attempt.id, { taskId: task.id, code: error.code, message: error.message, retry }, SYSTEM);
+      this.store.event('attempt.failed', attempt.id, { taskId: task.id, code: error.code, message: error.message, retry,
+        ...(stopped || this.closing ? { interrupted: true } : {}) }, SYSTEM);
       if (!retry && !stopped && !this.closing && !task.repairOf && task.kind === 'work') this.scheduleRepair(this.store.require('tasks', task.id), error.message, { code: error.code ?? null });
       else if (!retry && !stopped && !this.closing && task.kind === 'repair') this.coordinateFailure(this.store.require('tasks', task.id), error.message, { code: error.code ?? null });
       else if (!retry && !stopped && !this.closing) this.block(this.store.require('tasks', task.id), 'execution', error.message, '自动重试已用完，请补充执行条件后恢复此分支。', { code: error.code ?? null });

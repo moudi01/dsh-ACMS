@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { createAgentApi } from '../src/host/agent-api.js';
 import { createRoutes } from '../src/host/http.js';
 import { EventDeliveries } from '../src/host/event-bridge.js';
-import { fixture } from './helpers.js';
+import { fixture, until } from './helpers.js';
 
 async function setup(t) {
   const f = await fixture(t);
@@ -105,4 +105,36 @@ test('local receiver retries one durable event ID after restart and checks chang
   f.command('agentCredential.revoke', { credentialId: c.credential.id });
   emit('task.blocked', { route: 'owner' }); await pump.tick(); assert.equal(received.length, prior + 1);
   await pump.close(); assert.equal(f.adapter.calls.length, 0);
+});
+
+for (const uncertain of [false, true]) test('cancelled work emits only the confirmed subscription facts, uncertain cleanup=' + uncertain, async t => {
+  const f = await setup(t);
+  const credential = f.issue(['events.read'], { goalIds: [f.goal.id] }).credential;
+  f.command('eventSubscription.save', { goalId: f.goal.id, credentialId: credential.id, categories: ['cancelled', 'failure'],
+    receiverUrl: 'http://127.0.0.1:12345/fixture' });
+  const messages = [];
+  const deliveries = new EventDeliveries(f.store, { transport: async (_url, init) => {
+    messages.push(JSON.parse(init.body));
+    return new Response(null, { status: 204 });
+  } });
+  f.adapter.delay = 30000;
+  const start = f.adapter.start.bind(f.adapter);
+  f.adapter.start = async input => {
+    const activation = await start(input);
+    if (uncertain) {
+      const dispose = activation.dispose;
+      activation.dispose = async () => { await dispose(); throw new Error('PRIVATE_CLEANUP_DETAILS'); };
+    }
+    return activation;
+  };
+  const work = f.task();
+  await f.start();
+  await until(() => f.adapter.calls.length === 1);
+  f.command('goal.cancel', { id: f.goal.id, expectedRevision: f.store.require('goals', f.goal.id).revision, reason: 'PRIVATE_CANCEL_REASON' });
+  await until(() => !f.engine.live.size && f.store.require('tasks', work.id).status === (uncertain ? 'reconciling' : 'cancelled'));
+  for (let i = 0; i < 3; i++) await deliveries.tick();
+  assert.deepEqual(messages.map(m => m.type), uncertain ? ['goal.cancelled', 'attempt.cleanup.failed'] : ['goal.cancelled']);
+  if (uncertain) assert.equal(messages[1].taskId, work.id);
+  assert.ok(!JSON.stringify(messages).includes('PRIVATE_'));
+  await deliveries.close();
 });

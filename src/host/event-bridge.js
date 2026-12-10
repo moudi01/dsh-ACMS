@@ -38,8 +38,8 @@ function category(type, body) {
     ['plan.approval.required', 'goal.delivery_approval.required'].includes(type)) return 'decision';
   if (type === 'goal.succeeded') return 'delivery';
   if (type === 'goal.cancelled') return 'cancelled';
-  if ((type === 'attempt.failed' && body.retry === false) || (type === 'goal.status.changed' && body.status === 'failed') ||
-    ['goal.github.check_failed', 'goal.cost_budget.breached', 'integration.failed', 'goal.candidate_merge.failed'].includes(type)) return 'failure';
+  if ((type === 'attempt.failed' && body.retry === false && !body.interrupted) || (type === 'goal.status.changed' && body.status === 'failed') ||
+    ['attempt.cleanup.failed', 'goal.github.check_failed', 'goal.cost_budget.breached', 'integration.failed', 'goal.candidate_merge.failed'].includes(type)) return 'failure';
   return null;
 }
 
@@ -55,6 +55,7 @@ function nextDelivery(store, sub, cursor) {
         event.contractVersion = data.contractVersion ?? null;
         event.deliveryHash = data.deliveryHash ?? null;
       }
+      if (row.type === 'attempt.cleanup.failed') event.taskId = data.taskId;
       if (row.type === 'goal.github.check_failed') {
         event.pullNumber = data.number;
         event.head = data.head;
