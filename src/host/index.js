@@ -10,6 +10,7 @@ import { DshAdapter } from '../adapters/dsh.js';
 import { createRoutes } from './http.js';
 import { createAgentApi } from "./agent-api.js";
 import { assert } from '../core/util.js';
+import { GithubIntegration } from './github.js';
 
 export const name = 'acms';
 export const inject = ['connection', 'agents', 'subagents', 'tools'];
@@ -22,11 +23,13 @@ export async function apply(ctx, config = {}) {
   const workspaces = new WorkspaceManager(dataDir, company); const adapter = new DshAdapter(ctx, company, dataDir); const engine = new Engine(company, adapter, workspaces);
   const conversations = new Conversations(company, engine, adapter, dataDir);
   const runtime = { dataDir, company, workspaces, adapter, engine, conversations };
+  runtime.github = new GithubIntegration(runtime, config.githubRepositories);
   const agentApi = createAgentApi(runtime, { dataDir });
   let disposed = false;
   async function dispose() {
     if (disposed) return;
     disposed = true;
+    await runtime.github.close();
     try { await agentApi.close(); } catch { }
     try { await conversations.close(); } catch { }
     try { await engine.stop(); } catch { }

@@ -7,6 +7,8 @@ async function request(route, options = {}) {
   return value;
 }
 export const api = {
+  githubView: (scope, signal) => request('github?' + new URLSearchParams(scope), { signal }),
+  githubAction: input => request('github', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) }),
   conversation: (input, signal) => request('conversation', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input), signal }),
   messages: (id, signal, before) => request(`conversation?id=${encodeURIComponent(id)}${before ? `&before=${encodeURIComponent(before)}` : ''}`, { signal }),
   pairing: input => request('pairing', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) }),

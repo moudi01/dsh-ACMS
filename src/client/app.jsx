@@ -154,7 +154,10 @@ function usePanelContext(scope, cursor, epoch, enabled, selection, retry) {
 export function App() {
   const [tab, setTab] = useState('overview'); const [modal, setModal] = useState(null); const [selection, setSelection] = useState(null);
   const selected = selection?.id;
-  const [scope, setScope] = useState({}); const [entityView, setEntityView] = useState(null);
+  const [scope, setScope] = useState({}); const [entityView, setEntityView] = useState(() => {
+    const id = new URLSearchParams(window.location.search).get('acmsGoal');
+    return /^goal_[a-f0-9-]{36}$/.test(id ?? '') ? { kind: 'goal', id } : null;
+  });
   const view = tab === 'overview' || tab === 'tasks' ? 'dashboard' : 'panel';
   const { data, epoch, error, connected, updated, refresh } = useCompany(view);
   const currentEpoch = useRef(epoch);
@@ -288,11 +291,11 @@ function DashboardPending({ data, navigate, open }) {
     <p className="acms-sectionnote">这些等待只影响相关任务，其余工作继续。</p>
     {!page.total && <Empty title="暂时没有待办决定">智能体会先尝试自行解决可处理的问题。</Empty>}
     {page.items.map(item => <div className="acms-inbox" key={item.id}>
-      <span className="acms-tag">{item.kind === 'plan' ? '计划审批' : item.kind === 'delivery' ? '交付审批' : item.interactionKind}</span>
+      <span className="acms-tag">{item.kind === 'plan' ? '计划审批' : item.kind === 'delivery' ? '交付审批' : item.kind === 'github' ? 'GitHub 检查失败' : item.interactionKind}</span>
       <h3>{item.title}</h3>
       {item.kind === 'question' ? <><p>{item.question}</p><button onClick={() => open('answer', { id: item.id })}>查看并回复 →</button></> : <>
-        <p>{item.kind === 'plan' ? `${item.count} 项任务待批准` : '候选已完成验收'}</p>
-        <button onClick={() => navigate('goal', item.goalId)}>{item.kind === 'plan' ? '查看计划提案 →' : '查看交付审批 →'}</button>
+        <p>{item.kind === 'plan' ? `${item.count} 项任务待批准` : item.kind === 'github' ? `PR #${item.number} 需要负责人核对` : '候选已完成验收'}</p>
+        <button onClick={() => navigate('goal', item.goalId)}>{item.kind === 'plan' ? '查看计划提案 →' : item.kind === 'github' ? '查看失败检查 →' : '查看交付审批 →'}</button>
       </>}
     </div>)}
     <DashboardMore page={page} label="待办" />
