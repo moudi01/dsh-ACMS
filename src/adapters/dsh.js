@@ -9,10 +9,32 @@ import { PairedRuntimes } from './paired.js';
 import { unknownExecution } from '../runtime/execution-receipt.js';
 import { environmentFailure } from '../runtime/preflight.js';
 import { readModelCostRates } from '../runtime/model-cost-rates.js';
+import { goalCostRoute } from '../core/goal-cost-budget.js';
 
 const TASK_TOOLS = ['read', 'write', 'edit', 'bash', 'terminal_open'];
 
 export class DshAdapter {
+  bestEffortCost = {
+    id: 'dsh-owner-estimate/1',
+    start: async input => {
+      let dispatched = false, activation;
+      try {
+        activation = await this.start({ ...input, onDispatch: () => { dispatched = true; } });
+      } catch (error) {
+        if (!dispatched && this.start === DshAdapter.prototype.start) throw Object.assign(new Error(error.message, { cause: error }), error,
+          { noDispatchAuthorizationId: input.authorization.authorizationId });
+        throw error;
+      }
+      return { ...activation, dispose: async () => {
+        await activation.dispose();
+        return { authorizationId: input.authorization.authorizationId, cleanupConfirmed: true };
+      } };
+    },
+    reconcile: async (authorization, attempt) => {
+      const fact = await this.reconcile(attempt);
+      return { ...fact, authorizationId: authorization.authorizationId };
+    },
+  };
   constructor(ctx, company, dataDir, options = {}) { this.ctx = ctx; this.company = company; this.dataDir = dataDir; this.parent = null; this.creatingParent = null; this.activations = new Map(); this.metadata = new Map(); this.diagnostics = new Map(); this.activeProbes = 0; this.paired = options.paired ?? new PairedRuntimes(company, dataDir, { spawn: spec => ctx.subprocess.spawn(spec) }); }
   providers() {
     const native = [...this.ctx.subagents.providers.values()].filter(p => typeof p.prepareContinuable === "function" && p.capabilities.agentOptions).map(p => ({ name: p.name, model: null, capabilities: p.capabilities, persistent: false, local: true, origin: "internal", capabilitySource: "runtime", continuity: "unsupported", runningMessages: "supported", tools: "supported", sandbox: "supported", inheritsParentContext: p.inheritsParentContext === true, cost: null }));
@@ -214,7 +236,9 @@ export class DshAdapter {
     return null;
   }
   async select(agent, { ignoreHealth = false, requirements, task } = {}) {
-    const costRouting = task?.costRouting === true ? {
+    const budgetRouting = task?.kind === 'work' && task.costRouting === undefined && task.goalId &&
+      this.company.store?.get('goalCostBudgets', task.goalId)?.compareCostRoutes === true;
+    const costRouting = task?.costRouting === true || budgetRouting ? {
       kind: task.kind, defaultFingerprint: this.costDefaultFingerprint(),
       reviewScope: task.origin?.kind === 'owner-review-request' && task.reviewOf ? task.reviewScope : null,
       read: () => readModelCostRates(this.dataDir), previous: () => this.previousTaskRoute(task, agent),
@@ -223,7 +247,9 @@ export class DshAdapter {
     } : null;
     const catalog = await this.modelCatalog();
     const policy = this.company.policy();
-    return selectRoute({ candidates: this.candidates(catalog), preferences: this.preferences(), requirements: requirements ?? {}, binding: bindingFromAgent(agent), policy, ignoreHealth, costRouting });
+    const selection = selectRoute({ candidates: this.candidates(catalog), preferences: this.preferences(), requirements: requirements ?? {}, binding: bindingFromAgent(agent), policy, ignoreHealth, costRouting });
+    if (budgetRouting && selection.costComparison) selection.costComparison.authorization = 'goal-cost-budget';
+    return selection;
   }
   async modelContext(requirements) {
     const selection = await this.select({ provider: "auto", model: "" }, { requirements });
@@ -298,7 +324,7 @@ export class DshAdapter {
         'ROUTE_PREFLIGHT_STALE', '已选费率或续用路线的可用性已变化，需要重新选路并预检');
     }
   }
-  async start({ task, attempt, agent, prompt, continuation, assertPromptCurrent, verifyPromptMaterials, signal, onAccepted, routeSelection, assertCurrent }) {
+  async start({ task, attempt, agent, prompt, continuation, assertPromptCurrent, verifyPromptMaterials, signal, onAccepted, routeSelection, assertCurrent, authorization, onDispatch }) {
     const selection = routeSelection ?? await this.select(agent, { requirements: task.requirements, task });
     const beforeDispatch = () => {
       signal.throwIfAborted();
@@ -308,8 +334,13 @@ export class DshAdapter {
     beforeDispatch();
     if (selection.status !== "selected") throw this.selectionFailure(agent, selection, { explainDepth: false });
     const provider = this.providerFor(selection);
+    const checkAuthorizedRoute = reasoningEffort => {
+      if (authorization) assert(digest(goalCostRoute({ ...selection, chosen: { ...selection.chosen, reasoningEffort } })) === digest(authorization.route),
+        'COST_AUTHORIZATION_STALE', '实际模型或思考深度已变化，请重新核对费用选路。');
+    };
     if (provider.origin === "external") {
       const reasoningEffort = selection.chosen.reasoningEffort ?? provider.reasoningEffort ?? null;
+      checkAuthorizedRoute(reasoningEffort);
       this.recordRoute(attempt, selection, provider, null, reasoningEffort);
       const input = { mode: "task", attemptId: attempt.id, generation: attempt.taskGeneration, kind: task.kind, cwd: task.workspace.path, contextKey: attempt.contextKey, prompt, onAccepted, beforeDispatch };
       input.execution = this.paired.execution(provider.name, input);
@@ -324,6 +355,7 @@ export class DshAdapter {
         const saved = this.company.store.require("attempts", attempt.id);
         this.company.store.put("attempts", { ...saved, provider: provider.name, model: provider.model, kind: task.kind, execution: input.execution });
       });
+      onDispatch?.();
       const result = this.paired.run(provider.name, input, signal).then(r => {
         if (this.company.store) this.company.store.transaction(() => { const saved = this.company.store.get("attempts", attempt.id); if (saved) this.company.store.put("attempts", { ...saved, reasoningEffort: r.reasoningEffort ?? null }); });
         return r.output;
@@ -338,9 +370,11 @@ export class DshAdapter {
       if (routed.chosen && routed.chosen.reasoningEffort !== effective) routed = { ...routed, chosen: { ...routed.chosen, reasoningEffort: effective } };
     }
     const reasoningEffort = details?.reasoning.effective ?? routed.chosen.reasoningEffort ?? provider.reasoningEffort ?? null;
+    checkAuthorizedRoute(reasoningEffort);
     const parentHandle = await this.root();
     this.recordRoute(attempt, routed, provider, provider.capabilities?.agentOptions ? provider.llmProvider : null, reasoningEffort);
     beforeDispatch();
+    onDispatch?.();
     const activation = await this.ctx.subagents.startActivation({ provider: provider.name, label: attempt.contextKey,
       request: { parent: parentHandle.agent, cwd: task.workspace.path, prompt: [{ type: "text", text: prompt }],
         ...(provider.capabilities.agentOptions ? { agentOptions: { provider: provider.llmProvider, model: provider.model, ...(reasoningEffort ? { reasoningEffort } : {}) } } : {}),

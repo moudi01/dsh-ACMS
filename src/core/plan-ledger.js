@@ -1,4 +1,4 @@
-import { assert, digest, integer, now, SYSTEM, text } from "./util.js";
+import { AcmsError, assert, digest, integer, now, SYSTEM, text } from "./util.js";
 import { reworkDetails } from "./rework.js";
 import { completeGoalContract, matchesGoalContract, taskContractVersion } from "./goal-contract.js";
 import { coordinationAuthority, releaseCoordinatedSource, releaseTimeBox } from "./coordination.js";
@@ -99,9 +99,9 @@ function proposalFingerprint(plan) {
     ...(plan.costPlan ? { costPlan: plan.costPlan } : {}) });
 }
 
-function releaseProposal(company, goal, task, plan, manager, decision = null, executor) {
+function releaseProposal(company, goal, task, plan, manager, decision = null, reprice = null) {
   const { store } = company;
-  const cost = isCostPlanner(goal, task) ? recheckCostPlan(company, goal, plan, decision ? { task, executor } : null) : null;
+  const cost = isCostPlanner(goal, task) ? recheckCostPlan(company, goal, plan, reprice) : null;
   // This marker and every assignment are written inside the same transaction.
   store.put('goals', { ...goal, planApproval: { ...goal.planApproval, approvedPlanId: plan.id } });
   const { records } = materializePlan(company, task, orderNodes(cost?.tasks ?? plan.proposalTasks), manager, plan.rationale);
@@ -146,20 +146,78 @@ function proposePlan(engine, task, attempt, ordered, facts, manager, output) {
   const unscopedWork = !!draft.costPlan && costPlanHasUnscopedWork(store, goal.id);
   const blockerReason = unscopedWork ? '请先移除未纳入此提案的旧任务。' :
     draft.costPlan?.status !== 'fits' ? draft.costPlan?.reason : null;
+  const automatic = draft.costPlan?.status === 'fits' && !goal.planApproval.project && !goal.planApproval.template && !unscopedWork;
+  const awaitingBill = automatic && !!draft.costPlan.planningEstimateMicros;
   const waiting = store.put('tasks', { ...current, status: 'blocked', summary: draft.summary,
-    blocker: { kind: 'plan-approval', planId: saved.id, reason: blockerReason ?? PLAN_APPROVAL_REQUIRED } });
+    blocker: { kind: 'plan-approval', planId: saved.id, ...(awaitingBill ? { awaitingPlanningBill: attempt.id } : {}),
+      reason: awaitingBill ? '等待规划账单结算，余额足够时将自动派工。' : blockerReason ?? PLAN_APPROVAL_REQUIRED } });
   store.event('plan.approval.proposed', task.id, { planId: saved.id, generation: saved.generation,
     goalContractVersion: saved.goalContractVersion, fingerprint, taskCount: proposalTasks.length,
     ...(draft.costPlan ? { costStatus: draft.costPlan.status, minimumMicros: draft.costPlan.minimumMicros } : {}),
     decision: { kind: 'manager-proposal', by: manager.id, basis: saved.rationale || saved.summary } }, manager, { goalId: task.goalId });
-  if (draft.costPlan?.status === 'fits' && !goal.planApproval.project && !goal.planApproval.template &&
-      !unscopedWork) {
+  if (automatic && !awaitingBill) {
     const fields = releaseProposal(engine.company, goal, waiting, saved, manager);
     const released = store.put('plans', { ...saved, ...fields });
     engine.updateGoal(goal.id);
     return released;
   }
   return saved;
+}
+
+function currentProposalState(company, plan) {
+  const { store } = company;
+  const goal = store.require('goals', plan.goalId);
+  const task = store.require('tasks', plan.taskId);
+  const attempt = store.require('attempts', plan.attemptId);
+  assertGoalOpen(goal);
+  // Entity restore clears live attempt pointers. The retained blocker and the
+  // completed, cleaned attempt still identify exactly this proposal generation.
+  assert(!['deleted', 'archived', 'succeeded'].includes(goal.status) && goal.contractChange?.status !== 'pending' &&
+    store.require('projects', goal.projectId).status !== 'deleted' && isApprovalPlanner(goal, task) && !goal.planApproval.approvedPlanId &&
+    task.generation === plan.generation && (!task.activeAttemptId || task.activeAttemptId === attempt.id) &&
+    task.blocker?.kind === 'plan-approval' && task.blocker.planId === plan.id &&
+    attempt.taskId === task.id && attempt.goalId === goal.id && attempt.taskGeneration === task.generation &&
+    attempt.agentId === plan.managerId && matchesGoalContract(goal, task, attempt),
+  'STALE_PLAN_APPROVAL', '当前目标、规划合同或规划任务已变化，请刷新提案。');
+  assert(attempt.status === 'completed' && attempt.resultAccepted && !attempt.cleanupPending && !attempt.cleanupUncertain && !task.stopRequested,
+    'PLAN_CLEANUP_PENDING', '请先等待规划执行和进程清理完成。');
+  assert(task.status === 'blocked', 'STALE_PLAN_APPROVAL', '请先恢复规划任务，或查看目标的执行状态。');
+  return { goal, task, attempt };
+}
+
+export function releaseSettledPlanningBills(engine) {
+  const { company, store } = engine;
+  for (const candidate of store.settledPlanningBills()) {
+    try {
+      store.transaction(() => {
+        engine.fenced();
+        const task = store.get('tasks', candidate.id);
+        if (task?.revision !== candidate.revision || task.stopRequested || task.goalPauseId || company.policy().paused) return;
+        const goal = store.require('goals', task.goalId), gate = goal.planApproval;
+        if (!gate?.costPlanning || gate.approvedPlanId || gate.project || gate.template || goal.executionControl) return;
+        const plan = store.get('plans', task.blocker?.planId);
+        if (plan?.approvalStatus !== 'pending' || plan.attemptId !== task.blocker.awaitingPlanningBill ||
+          store.get('goalCostAttempts', plan.attemptId)?.status !== 'settled') return;
+        const { attempt } = currentProposalState(company, plan);
+        assert(proposalFingerprint(plan) === plan.fingerprint, 'STALE_PLAN_APPROVAL', '规划版本已变化，请刷新提案。');
+        const manager = managerForPlan(company, task, attempt);
+        const fields = releaseProposal(company, goal, task, plan, manager, null, { task, executor: engine.adapter.taskCost });
+        store.put('plans', { ...plan, ...fields });
+        engine.updateGoal(goal.id);
+      });
+    } catch (error) {
+      if (error.code === 'PLAN_CLEANUP_PENDING') continue;
+      if (!(error instanceof AcmsError) || ['LEASE_LOST', 'ENGINE_BUSY'].includes(error.code)) throw error;
+      // The transaction rolled back every assignment. Leave one owner decision
+      // on the same proposal if its scope, price, capacity or authority changed.
+      store.transaction(() => {
+        engine.fenced();
+        const task = store.get('tasks', candidate.id);
+        if (task?.revision === candidate.revision) store.put('tasks', { ...task,
+          blocker: { kind: 'plan-approval', planId: task.blocker.planId, reason: error.message } });
+      });
+    }
+  }
 }
 
 export function decidePlanApproval(company, args, actor, executor) {
@@ -177,22 +235,7 @@ export function decidePlanApproval(company, args, actor, executor) {
     assert(historical.reason === reason, 'CONFLICT', '此版本已记录该决定及其理由。');
     return plan;
   }
-  const goal = store.require('goals', plan.goalId);
-  const task = store.require('tasks', plan.taskId);
-  const attempt = store.require('attempts', plan.attemptId);
-  assertGoalOpen(goal);
-  // Entity restore clears live attempt pointers. The retained blocker and the
-  // completed, cleaned attempt still identify exactly this proposal generation.
-  assert(!['deleted', 'archived', 'succeeded'].includes(goal.status) && goal.contractChange?.status !== 'pending' &&
-    store.require('projects', goal.projectId).status !== 'deleted' && isApprovalPlanner(goal, task) && !goal.planApproval.approvedPlanId &&
-    task.generation === plan.generation && (!task.activeAttemptId || task.activeAttemptId === attempt.id) &&
-    task.blocker?.kind === 'plan-approval' && task.blocker.planId === plan.id &&
-    attempt.taskId === task.id && attempt.goalId === goal.id && attempt.taskGeneration === task.generation &&
-    attempt.agentId === plan.managerId && matchesGoalContract(goal, task, attempt),
-  'STALE_PLAN_APPROVAL', '当前目标、规划合同或规划任务已变化，请刷新提案。');
-  assert(attempt.status === 'completed' && attempt.resultAccepted && !attempt.cleanupPending && !attempt.cleanupUncertain && !task.stopRequested,
-    'PLAN_CLEANUP_PENDING', '请先等待规划执行和进程清理完成。');
-  assert(task.status === 'blocked', 'STALE_PLAN_APPROVAL', '请先恢复规划任务，或查看目标的执行状态。');
+  const { goal, task, attempt } = currentProposalState(company, plan);
   const reopening = action === 'revise' && plan.approvalStatus === 'rejected';
   assert(plan.approvalStatus === 'pending' || reopening, 'STALE_PLAN_APPROVAL', '此提案已作决定，请查看当前版本。');
   const decision = { kind: 'owner-decision', by: actor.id, action, reason, at: now(), fingerprint: plan.fingerprint,
@@ -200,7 +243,7 @@ export function decidePlanApproval(company, args, actor, executor) {
   let fields;
   if (action === 'approve') {
     const manager = managerForPlan(company, task, attempt);
-    fields = releaseProposal(company, goal, task, plan, manager, decision, executor);
+    fields = releaseProposal(company, goal, task, plan, manager, decision, { task, executor });
   } else if (action === 'revise') {
     const revised = restartForChange(company, task, { direct: true });
     store.put('tasks', { ...revised, status: 'ready', activeAttemptId: null, blocker: null, feedback: reason, summary: '' });

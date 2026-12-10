@@ -301,6 +301,7 @@ const forecastReasons = {
   'contract-changed': '目标合同或规划版本已变化。',
   'quote-stale': '原估算来源已变化或当前无法核对。',
   'cost-contract-breach': '执行器的实际费用已超过承诺上界。',
+  'best-effort-unsettled': '尽力执行的实际费用待核对，已占用的余额未计入预计费用。',
   'awaiting-cost-receipt': '部分执行已清理，实际费用仍待回执。原预留计入已覆盖小计。',
   'execution-cleanup-pending': '部分执行的清理尚未核对，原预留计入已覆盖小计。',
   'work-changed': '部分已批准任务被移除或其版本、分派、依赖已变化。',
@@ -347,8 +348,8 @@ function GoalCostForecast({ goalId, budgetRevision }) {
             <dt>{headroomLabel}</dt>
             <dd>{usdFromMicros(report.headroomMicros.replace(/^-/, ''))}</dd>
           </>}
-          <dt>已报告结算</dt><dd>{report.ledger.reportedAttempts ? usdFromMicros(report.ledger.settledMicros) : '尚无费用回执'}</dd>
-          <dt>执行预留上界</dt><dd>{usdFromMicros(report.ledger.reservedMicros)} · {report.ledger.reservedAttempts} 次待结算</dd>
+          <dt>已核对结算</dt><dd>{(report.ledger.reportedAttempts || report.ledger.ownerSettledAttempts) ? usdFromMicros(report.ledger.settledMicros) : '尚无费用回执'}</dd>
+          <dt>{report.ledger.bestEffortAttempt ? '尽力执行占用余额' : '执行预留上界'}</dt><dd>{usdFromMicros(report.ledger.reservedMicros)} · {report.ledger.reservedAttempts} 次待结算</dd>
           <dt>未开始任务估算小计</dt><dd>{report.unstartedMicros === null ? '未知' : usdFromMicros(report.unstartedMicros)} · 已覆盖 {report.coverage.unstarted} 项</dd>
           <dt>剩余验收计划预留</dt><dd>{plannedReserve(report.acceptance)}</dd>
           <dt>剩余返工计划预留</dt><dd>{plannedReserve(report.rework)}</dd>
@@ -397,7 +398,7 @@ function OptionalCostDecision({ goal, tasks, act, busy }) {
         {waiting.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}
       </select></Field>
       <p>本次延期范围 · {scope.map(id => tasks.find(task => task.id === id)?.title ?? id).join('、')}</p>
-      <p className="acms-sectionnote">上次核对的单次费用上界 {usdFromMicros(seed.costBudgetHold.bound.upperMicros)}。确认会先进行无付费核价，再决定是否延期。</p>
+      <p className="acms-sectionnote">上次核对的{seed.costBudgetHold.bound.kind === 'owner-estimate' ? '单次所有者估算' : '单次费用上界'} {usdFromMicros(seed.costBudgetHold.bound.estimateMicros ?? seed.costBudgetHold.bound.upperMicros)}。确认会先进行无付费核价，再决定是否延期。</p>
       <Field label="延期理由"><textarea rows={2} value={reason} maxLength={2000} onChange={event => setReason(event.target.value)} /></Field>
       <ActionButton type="submit" reason={unavailable}>确认可选项本轮延期</ActionButton>
       <p className="acms-sectionnote">重新核价并继续派发时，若符合预算和其他门禁，任务会正常执行并使用授权额度。</p>
@@ -405,6 +406,26 @@ function OptionalCostDecision({ goal, tasks, act, busy }) {
         onClick={() => act('task.resume', { id: seed.id }, '已请求重新核价并继续派发。通过门禁后会执行并使用授权额度。')}>重新核价并继续派发</ActionButton>
     </form>}
     {completed.map(task => <p key={task.id}>{task.title} · 本轮延期 · {task.costBudgetDeferral.reason}</p>)}
+  </section>;
+}
+
+function BestEffortBill({ goal, hold, tasks, act, busy }) {
+  const [actualUsd, setActualUsd] = useState('');
+  const [receiptId, setReceiptId] = useState('');
+  return <section aria-label="尽力执行费用核对">
+    <h4>尽力执行费用核对</h4>
+    <p>{tasks.find(task => task.id === hold.taskId)?.title ?? hold.taskId} · {hold.route.provider} / {hold.route.model} · 执行 <code>{hold.id}</code></p>
+    {hold.status === 'awaiting-receipt' ? <form onSubmit={async event => {
+      event.preventDefault();
+      try {
+        await act('goal.cost_budget.reconcile', { id: goal.id, attemptId: hold.id, authorizationId: hold.authorizationId, actualUsd, receiptId }, '已按所有者核对的账单结算');
+      } catch { /* The owner command displays its error. */ }
+    }}>
+      <p>执行已清理。请核对本次执行对应的实际账单，或等待执行器的最终费用回执。</p>
+      <Field label="实际账单金额（美元）"><input required inputMode="decimal" value={actualUsd} onChange={event => setActualUsd(event.target.value)} /></Field>
+      <Field label="账单来源或编号"><input required maxLength={200} value={receiptId} onChange={event => setReceiptId(event.target.value)} /></Field>
+      <ActionButton type="submit" reason={busy ? '正在保存，请稍候' : !actualUsd.trim() || !receiptId.trim() ? '请填写实际金额与账单来源' : ''}>按实际账单结算</ActionButton>
+    </form> : <p>等待执行结束并确认清理。在此期间本目标不会启动下一次模型调用。</p>}
   </section>;
 }
 
@@ -416,11 +437,17 @@ function GoalCostBudget({ goal, tasks, act, busy }) {
   return <section className="acms-review-state" aria-label="目标金额上限">
     <h3>目标金额上限</h3>
     <dl className="acms-definition">
+      <dt>预算模式</dt><dd>{budget.bestEffort ? '允许尽力控制' : '严格控制'}</dd>
+      {budget.bestEffort && <><dt>所有者单次估算</dt><dd>{usdFromMicros(budget.bestEffort.estimateMicros)} · 实际账单可能超出授权金额</dd></>}
       <dt>授权上限</dt><dd>{usdFromMicros(budget.limitMicros)}</dd>
-      <dt>已报告费用</dt><dd>{budget.reportedAttempts ? `${usdFromMicros(budget.settledMicros)} · ${budget.reportedAttempts} 次结算` : '尚无费用回执'}</dd>
-      <dt>已预留上界</dt><dd>{usdFromMicros(budget.reservedMicros)} · {budget.reservedAttempts} 次待结算</dd>
+      <dt>已报告费用</dt><dd>{budget.reportedAttempts ? `${usdFromMicros(BigInt(budget.settledMicros) - BigInt(budget.ownerSettledMicros ?? 0))} · ${budget.reportedAttempts} 次结算` : '尚无费用回执'}</dd>
+      {budget.bestEffort && <><dt>所有者已核对账单</dt><dd>{budget.ownerSettledAttempts ? `${usdFromMicros(budget.ownerSettledMicros)} · ${budget.ownerSettledAttempts} 次结算` : '尚无已核对账单'}</dd></>}
+      <dt>{budget.bestEffortAttempt ? '尽力执行占用余额' : '已预留上界'}</dt><dd>{usdFromMicros(budget.reservedMicros)} · {budget.reservedAttempts} 次待结算</dd>
       <dt>可派发余额</dt><dd>{usdFromMicros(budget.availableMicros)}</dd>
     </dl>
+    {budget.compareCostRoutes && <p>本目标已授权普通任务比较本机等价模型费率。</p>}
+    {budget.bestEffortAttempt && <BestEffortBill key={budget.bestEffortAttempt.id} goal={goal} hold={budget.bestEffortAttempt} tasks={tasks} act={act} busy={busy} />}
+    {budget.bestEffort && BigInt(budget.settledMicros) > BigInt(budget.limitMicros) && <p role="alert">已核对费用超过授权金额。继续派发需要追加金额，也可结束目标。</p>}
     {budget.awaitingReceiptAttempts > 0 && <p>{budget.awaitingReceiptAttempts} 次已清理执行的费用仍未知，预留继续保留。</p>}
     {budget.breach && <p role="alert">执行器报告的费用超过预留上界，后续派发已停。请核对费用回执。</p>}
     {holds.map(reason => <p key={reason}>{reason}</p>)}
@@ -482,13 +509,14 @@ function PlanCostDetails({ goal, plan }) {
       <dt>最低交付估算</dt><dd>{cost.minimumMicros === null ? '未知' : usdFromMicros(cost.minimumMicros)}</dd>
       <dt>含可选任务估算</dt><dd>{cost.fullMicros === null ? '未知' : usdFromMicros(cost.fullMicros)}</dd>
       {estimate && <>
-        <dt>估算来源</dt><dd>{estimate.executorId} · {estimate.quoteId}</dd>
+        <dt>估算来源</dt><dd>{estimate.source === 'owner' ? '所有者填写的单次模型费用估算' : `${estimate.executorId} · ${estimate.quoteId}`}</dd>
+        {cost.planningEstimateMicros && <><dt>本轮规划估算</dt><dd>{usdFromMicros(cost.planningEstimateMicros)} · 规划结算后按当前余额核对</dd></>}
         <dt>验收计划预留</dt><dd>{usdFromMicros(estimate.acceptance.micros)} · {estimate.acceptance.basis}</dd>
         <dt>返工计划预留</dt><dd>{usdFromMicros(estimate.rework.micros)} · {estimate.rework.basis}</dd>
       </>}
     </dl>
     {cost.reason && <p>{cost.reason}</p>}
-    {estimate && <p className="acms-sectionnote">计划估算用于范围决策。实际派发仍逐次预留，费用以可信回执结算。</p>}
+    {estimate && <p className="acms-sectionnote">计划估算用于范围决策。实际派发仍逐次预留，费用以核对后的账单结算。</p>}
   </section>;
 }
 
@@ -502,7 +530,7 @@ function PlanProposal({ goal, task, plan, data, act, busy }) {
   const budget = goal.costBudget, cost = plan.costPlan;
   const budgetReason = !goal.planApproval.costPlanning ? '' : !cost?.estimate ? '先退回提案并补齐可信估算。' :
     budget.breach || BigInt(budget.availableMicros) < BigInt(cost.selectedMicros) ? '当前余额不足以批准此计划版本。' : '';
-  const badge = plan.costRelease?.kind === 'automatic' ? '已按金额核验派工' :
+  const badge = plan.costRelease?.kind === 'automatic' ? '已按金额核验派工' : task.blocker?.awaitingPlanningBill ? '等待规划费用结算' :
     goal.planApproval.costPlanning && plan.approvalStatus === 'pending' && cost?.status !== 'fits' ? '等待预算决定' : planLabels[plan.approvalStatus];
   const canDecide = ['pending', 'rejected'].includes(plan.approvalStatus) && !['cancelled', 'archived', 'deleted', 'succeeded'].includes(goal.status);
   const decide = async (action, message) => {
@@ -522,6 +550,7 @@ function PlanProposal({ goal, task, plan, data, act, busy }) {
       <dt>取舍与依据</dt><dd className="acms-preserve">{plan.rationale || plan.summary}</dd>
     </dl>
     <PlanCostDetails goal={goal} plan={plan} />
+    {plan.approvalStatus === 'pending' && cost?.planningEstimateMicros && task.blocker?.reason && <p>{task.blocker.reason}</p>}
     <details open={plan.approvalStatus === 'pending'}><summary>拟派发任务（{plan.proposalTasks.length}）</summary>
       {plan.proposalTasks.map(node => {
         const intent = cost?.intent.nodes.find(item => item.key === node.key);
@@ -534,7 +563,7 @@ function PlanProposal({ goal, task, plan, data, act, busy }) {
           {node.assignee && <p>拟执行人员 · {data.agents.find(agent => agent.id === node.assignee)?.name ?? node.assignee}</p>}
           {intent && <p>{intent.importance === 'required' ? '必做' : intent.importance === 'optional' ? '可选' : '分类待补充'}
             {estimate && !cost.selectedKeys.includes(node.key) && ' · 已延期'}
-            {estimate ? ` · 估算 ${usdFromMicros(estimate.micros)} · ${estimate.route.model} · ${estimate.basis}` : ' · 估算未知'}</p>}
+            {estimate ? ` · 估算 ${usdFromMicros(estimate.micros)} · ${estimate.route?.model ?? '派发时确定模型'} · ${estimate.basis}` : ' · 估算未知'}</p>}
           {intent?.modelBasis && <p className="acms-preserve">选模依据 · {intent.modelBasis}</p>}
         </div>;
       })}
