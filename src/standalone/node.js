@@ -34,7 +34,12 @@ async function hashInput(context, job, check) {
     const after = await handle.stat();
     assert(bytes === before.size && after.size === bytes && after.ctimeMs === before.ctimeMs, 'INPUT', 'Input changed while reading.');
     return { sha256: hash.digest('hex'), bytes };
-  } finally { await handle.close(); }
+  } finally {
+    try { await handle.close(); }
+    catch (cause) {
+      throw Object.assign(new Error('File cleanup could not be confirmed; the node must stop.', { cause }), { code: 'NODE_CLEANUP_UNKNOWN' });
+    }
+  }
 }
 
 export async function runNode(context, { signal, onReady } = {}) {
@@ -86,7 +91,11 @@ export async function runNode(context, { signal, onReady } = {}) {
       try {
         check();
         if (job.contract.execution.kind === 'work') details = await hashInput(context, job, check);
-      } catch { if (!stopped) details = { inputUnavailable: true }; }
+      } catch (error) {
+        // Leave the claimed row intact: only a subsequent exclusive node session can prove this one stopped.
+        if (error.code === 'NODE_CLEANUP_UNKNOWN') throw error;
+        if (!stopped) details = { inputUnavailable: true };
+      }
       store.transaction(() => {
         const current = store.require(jobs, job.id);
         assert(current.status === 'running' && current.sessionId === sessionId && current.key === job.key, 'IDENTITY', 'Node ownership changed.');

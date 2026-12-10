@@ -10,7 +10,10 @@ fs.open = async (file, ...args) => {
   if (path.basename(file) === context.config.inputFile) {
     const released = new Promise(resolve => process.once('message', resolve));
     process.send('reading');
-    await released;
+    const operation = await released;
+    const handle = await open(file, ...args);
+    if (operation === 'fail-close') handle.close = async () => { throw new Error('Injected close failure'); };
+    return handle;
   }
   return open(file, ...args);
 };

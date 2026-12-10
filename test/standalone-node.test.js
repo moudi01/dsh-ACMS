@@ -118,6 +118,16 @@ test('standalone host and local node verify work, cancel safely, and recover acr
   host = await ready('host');
   await wait(() => goal(completedWhileOffline).status === 'succeeded', 'host recovered the matching terminal result');
   assert.equal(jobsFor(completedWhileOffline).length, 1);
+  const failedClose = await submit();
+  await wait(() => node.claims.length === 2, 'claim before file-close failure');
+  node.child.send('fail-close');
+  assert.notEqual(await node.done, 0);
+  await wait(() => work(failedClose).status === 'reconciling', 'failed file close retains occupancy');
+  assert.equal(jobsFor(failedClose)[0].receipt, undefined);
+  await cancel(failedClose);
+  node = await ready('node');
+  await wait(() => work(failedClose).status === 'cancelled', 'exclusive replacement proves the old node stopped');
+  assert.equal(jobsFor(failedClose).length, 1);
   assert.deepEqual(await fs.readFile(path.join(projectRoot, inputFile)), bytes);
   await once('stop-node'); assert.equal(await node.done, 0);
   await once('stop-host'); assert.equal(await host.done, 0);
