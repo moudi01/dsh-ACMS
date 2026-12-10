@@ -4,7 +4,7 @@
 
 ## 初始化
 
-在仓库或已解包的软件包根目录运行下列命令。新建一个独立的空数据目录，Windows 只授权本机操作者以及必需的系统账户。Linux 使用当前用户拥有的 0700 目录。项目源目录与数据目录须相互独立，项目根目录中需有配置的文件。公司令牌、节点凭据边界与进程锁均依赖同一受信本机操作系统用户和本地 SQLite 文件锁。
+在仓库或已解包的软件包根目录运行下列命令。新建一个独立的空数据目录，Windows 只授权本机操作者以及必需的系统账户。Linux 使用当前用户拥有的 0700 目录。新建安装需要支持硬链接和 SQLite 本机文件锁的文件系统，例如 NTFS 或 ext4。项目源目录与数据目录须相互独立，项目根目录中需有配置的文件。公司令牌、节点凭据边界与进程锁均依赖同一受信本机操作系统用户和本地 SQLite 文件锁。
 
 以下配置示例使用 Linux 绝对路径。Windows 将两个目录替换为 JSON 格式的 Windows 绝对路径，例如 `"D:\\lab\\standalone-data"`。把配置保存在数据目录之外，例如 `/home/alice/acms-config.json`。
 
@@ -28,7 +28,7 @@ node scripts/acms-standalone.mjs host --config /home/alice/acms-config.json
 node scripts/acms-standalone.mjs node --config /home/alice/acms-config.json
 ```
 
-`init` 返回 `projectId`、`templateId`、`ruleId`、`credentialFile` 和 `discoveryFile`。相同配置可重复初始化并沿用已有凭据。已有 DSH 数据库不能用于此入口。宿主先取得调度器租约，再在回环接口监听动态端口，并将 v1 `baseUrl` 写入发现文件。节点独占本地执行锁，持久登记节点 ID、能力和会话身份。同一安装同时最多运行一个宿主、一个节点。
+`init` 返回 `projectId`、`templateId`、`ruleId`、`credentialFile` 和 `discoveryFile`。相同配置可重复初始化并沿用已有凭据。首次初始化意外中断后可在原目录重试；初始化器核对未完成数据库与凭据文件的身份，保留其他数据。已有 DSH 数据库不能用于此入口。宿主先取得调度器租约，再在回环接口监听动态端口，并将 v1 `baseUrl` 写入发现文件。节点独占本地执行锁，持久登记节点 ID、能力和会话身份。同一安装同时最多运行一个宿主、一个节点。
 
 ## 提交和领取
 

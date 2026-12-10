@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
@@ -132,4 +132,59 @@ test('standalone host and local node verify work, cancel safely, and recover acr
   await once('stop-node'); assert.equal(await node.done, 0);
   await once('stop-host'); assert.equal(await host.done, 0);
   await assert.rejects(fs.access(installation.discoveryFile), { code: 'ENOENT' });
+});
+
+test('init recovers only its own interrupted database and token on a long project path', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'acms-standalone-init-'));
+  t.after(async () => {
+    const dir = await fs.realpath(root);
+    assert.equal(path.dirname(dir), await fs.realpath(os.tmpdir()));
+    assert.ok(path.basename(dir).startsWith('acms-standalone-init-'));
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  const projectRoot = path.join(root, 'p'.repeat(201)), dataDir = path.join(root, 'data'), config = path.join(root, 'config.json');
+  await fs.mkdir(projectRoot);
+  const settings = { projectRoot, dataDir, inputFile: 'input.bin' };
+  await fs.writeFile(config, JSON.stringify(settings));
+  // Kill the actual CLI after its credential is flushed but before its company transaction commits.
+  const interrupt = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { pathToFileURL } from 'node:url';
+    const write = fs.writeFileSync;
+    fs.writeFileSync = (...args) => {
+      write(...args);
+      if (String(args[0]).endsWith('operator.token')) process.exit(91);
+    };
+    syncBuiltinESMExports();
+    const [cli, config] = process.argv.slice(1);
+    process.argv = [process.execPath, cli, 'init', '--config', config];
+    await import(pathToFileURL(cli));
+  `;
+  const crash = () => spawnSync(process.execPath, ['--input-type=module', '--eval', interrupt, cli, config], { encoding: 'utf8', windowsHide: true });
+  const init = () => spawnSync(process.execPath, [cli, 'init', '--config', config], { encoding: 'utf8', windowsHide: true });
+  const interrupted = crash();
+  assert.equal(interrupted.status, 91, interrupted.stderr);
+  const [marker] = (await fs.readdir(dataDir)).filter(name => name.startsWith('.acms-init-v1-'));
+  const candidate = await fs.readFile(path.join(dataDir, marker, 'operator.token'));
+  const result = init();
+  assert.equal(result.status, 0, result.stderr);
+  const { projectId, credentialFile } = JSON.parse(result.stdout);
+  assert.ok(!candidate.equals(await fs.readFile(credentialFile)), 'Uncommitted credential was not replaced');
+  const live = openInstallation(config);
+  try {
+    assert.equal(live.store.require('projects', projectId).repoRoot, await fs.realpath(projectRoot));
+    assert.equal(live.store.list('agentCredentials').length, 1);
+    assert.equal(live.store.list('projects').length, 1);
+    assert.equal(JSON.parse(init().stdout).credentialFile, credentialFile);
+  } finally { live.store.close(); }
+  const otherData = path.join(root, 'second');
+  await fs.writeFile(config, JSON.stringify({ ...settings, dataDir: otherData }));
+  assert.equal(crash().status, 91);
+  const db = path.join(otherData, 'company.db');
+  await fs.rename(db, path.join(otherData, 'own-interrupted.db'));
+  const unrelated = Buffer.from('unrelated existing file; preserve exactly');
+  await fs.writeFile(db, unrelated);
+  assert.notEqual(init().status, 0);
+  assert.deepEqual(await fs.readFile(db), unrelated);
 });
