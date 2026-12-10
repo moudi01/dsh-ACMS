@@ -50,11 +50,13 @@ export function prepareTaskPrompt(company, task, attempt, options = {}) {
   const managerExtras = agent.role === "manager" ? buildManagerExtras(company, goal, task, options.managerContext) : {};
   const deliveryReturn = goal.deliveryApproval?.latestReturnId && ['work', 'repair', 'coordination'].includes(task.kind)
     ? company.store.get('deliveryApprovals', goal.deliveryApproval.latestReturnId) : null;
+  const requirements = Object.fromEntries(Object.entries(task.requirements ?? {}).filter(([, value]) => value != null && value !== 'none'));
   const contract = {
     attemptId: attempt.id, goal: { id: goal.id, title: goal.title, description: goal.description, acceptance: goal.acceptance,
       ...(reviewContext || workHandoff ? { constraints: goal.constraints ?? [] } : {}),
       contractVersion: contractVersion(goal), template: template ? { id: template.id, name: template.name, phases: template.phases } : null },
-    task: { id: task.id, title: task.title, description: task.description, acceptance: task.acceptance, kind: task.kind, reviewScope: task.reviewScope ?? null },
+    task: { id: task.id, title: task.title, description: task.description, acceptance: task.acceptance, kind: task.kind,
+      ...(Object.keys(requirements).length ? { requirements } : {}), reviewScope: task.reviewScope ?? null },
     role: { id: agent.id, name: agent.name, description: agent.description, grants: company.effectiveGrants({ id: agent.id, grants: attempt.grants }) }, workspace: task.workspace?.path,
     changeNotifications: (attempt.notificationIds ?? []).map(id => company.store.require('notifications', id)),
     ...(agent.role === 'manager' && goal.githubFailure ? { githubCheckFailure: goal.githubFailure } : {}),
@@ -105,7 +107,8 @@ export function prepareTaskPrompt(company, task, attempt, options = {}) {
       bytes: 'Hash the exact final bytes, including line endings, not Base64 text. The host hashes the manifest and entire ZIP externally. Rebuilding the ZIP requires fresh verification; archive verification is not content approval.',
       zip: 'Single-disk non-ZIP64 ZIP, stored or deflated, UTF-8 names, no links or unsafe/duplicate/case-alias paths. Limits: 64 MiB ZIP, 10000 entries, 32 MiB/file, 128 MiB expanded, 2 MiB manifest. The company artifact limit also applies.',
     },
-    ...(agent.role === "manager" && options.modelContext ? { modelContext: options.modelContext } : {}),
+    ...(agent.role === "manager" && options.modelContext ? { modelContext: options.modelContext,
+      modelRoutingInstructions: 'For planned or delegated tasks, use requirements for capabilities and reasoningEffort the work actually needs. Explain an escalation in requirements.rationale using the specific complexity or failure consequence. For routine work or review, preserve the normal route unless the task requires a change. A role name alone is not a reason to request a costly model or deeper reasoning. Leave unspecified capabilities and prices unknown.' } : {}),
     ...(source ? { review: { scope: 'task', task: source.title, acceptance: task.acceptance, goalContractVersion: task.reviewedContractVersion ?? 1,
       artifacts: artifacts.map(artifact => archiveProjection.project(reviewContext ? { ...artifact, blob: reviewPaths.get(artifact.id) } : artifact)),
       ...(reviewContext ? { sourceVersion: reviewContext.receipt.source, sourceFingerprint: reviewContext.receipt.sourceFingerprint,

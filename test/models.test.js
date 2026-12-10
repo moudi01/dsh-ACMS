@@ -3,6 +3,60 @@ import assert from 'node:assert/strict';
 import { DshAdapter } from '../src/adapters/dsh.js';
 import { initialModelBinding, modelName } from '../src/client/models.js';
 import { Store } from '../src/core/store.js';
+import { attemptForOwner } from '../src/core/panel-attempts.js';
+import { reportedRunnerRoute } from '../src/runtime/execution-receipt.js';
+
+test('depth binding conflict and depth-specific verification are enforced before native activation', async t => {
+  const { adapter, services, requests } = setup({ allowedProviders: ['spawn'], allowedModels: ['m'], maxConcurrent: 4 });
+  const store = new Store(':memory:'); t.after(() => store.close()); adapter.company.store = store;
+  services.agentDefaultModel.currentSelection = () => ({ provider: 'deepseek', model: 'm' });
+  const reasoning = { defaultEffort: 'low', efforts: [{ id: 'low' }, { id: 'high' }] };
+  services.llm.listModels = async provider => provider === 'deepseek' ? [{ id: 'm', provider, reasoning }] : [];
+  services.llm.resolveModelInfo = async () => ({ reasoning: { ...reasoning, defaultEffort: 'high' } });
+  const agent = { provider: 'spawn', model: 'm' }, task = { workspace: { path: '.' }, requirements: { reasoningEffort: 'high', verified: 'required' } };
+  const call = async (selectedAgent, selectedTask) => adapter.start({ task: selectedTask, agent: selectedAgent,
+    attempt: { id: 'unsubmitted', contextKey: 'ctx' }, prompt: 'local routing fixture', signal: new AbortController().signal });
+  await assert.rejects(call({ ...agent, reasoningEffort: 'low' }, task), error =>
+    error.details.selection.blocked.message.includes('low') && error.details.selection.fallbacks.some(item => item.reason === 'depth_conflict'));
+  const route = { llmProvider: 'deepseek', model: 'm', provider: 'spawn' };
+  const health = (depth, effective) => store.put('modelHealth', { id: adapter.healthKey({ ...route, reasoningEffort: depth }),
+    status: 'available', checkedAt: new Date().toISOString(), reasoning: { effective } });
+  store.put('modelHealth', { id: adapter.healthKey(route), status: 'unavailable', checkedAt: new Date().toISOString() });
+  const ordinary = { ...task, requirements: {} };
+  assert.equal((await adapter.inspectTaskRoute(ordinary, agent)).selection.status, 'blocked');
+  assert.equal((await adapter.inspectTaskRoute({ ...task, requirements: { reasoningEffort: 'high' } }, agent)).selection.status, 'selected');
+  await assert.rejects(call(agent, ordinary), error => error.details.selection.fallbacks.some(entry => entry.reason === 'health_unavailable'));
+  health(null, 'low');
+  assert.equal((await adapter.inspectTaskRoute(task,agent)).selection.status, 'blocked');
+  assert.equal((await adapter.inspectTaskRoute({ ...task, requirements: { reasoningEffort: 'low', verified: 'required' } },agent)).selection.status, 'selected');
+  health('high', 'high');
+  assert.equal((await adapter.inspectTaskRoute(task,agent)).selection.status, 'selected');
+  health('high', 'low');
+  assert.equal((await adapter.inspectTaskRoute(task,agent)).selection.status, 'blocked');
+  store.remove('modelHealth', adapter.healthKey({ ...route, reasoningEffort: 'high' }));
+  services.llm.listModels = async provider => provider === 'deepseek' ? [{ id: 'm', provider }] : [];
+  const unknown = { ...task, requirements: { verified: 'required' } };
+  assert.equal((await adapter.inspectTaskRoute(unknown,agent)).selection.status, 'blocked');
+  health(null, null);
+  await assert.rejects(call(agent, unknown), error => error.details.selection.blocked.message.includes('high'));
+  assert.deepEqual(requests, []);
+});
+
+test('attempt history separates configured parameters from runner and Codex reports', () => {
+  const runner = { runtime: 'runner', model: 'fixture' }, response = { executed: true, model: 'fixture', reasoningEffort: 'medium' };
+  const observed = reportedRunnerRoute(runner, response);
+  assert.deepEqual(observed, { source: 'runner', model: 'fixture', reasoningEffort: 'medium' });
+  assert.equal(reportedRunnerRoute({ ...runner, runtime: 'codex-app-server' }, response), null);
+  assert.equal(reportedRunnerRoute(runner, { ...response, model: 'other' }), null);
+  const old = { model: 'fixture', reasoningEffort: 'low' };
+  assert.equal(attemptForOwner(old).reportedRoute, undefined);
+  assert.deepEqual(attemptForOwner({ ...old, reportedRoute: observed }).reportedRoute, observed);
+  const usage = { servedModel: 'fixture', modelProvider: 'local' };
+  assert.deepEqual(attemptForOwner({ ...old, meteredUsage: usage }).reportedRoute, {
+    model: 'fixture', reasoningEffort: null, llmProvider: 'local', source: 'codex-turn' });
+  assert.deepEqual(attemptForOwner({ ...old, meteredUsage: usage, reroutedTurn: {} }).reportedRoute,
+    { source: 'rerouted', model: null, reasoningEffort: null });
+});
 
 function setup(policy = { allowedProviders: [], allowedModels: [], maxConcurrent: 4 }) {
   const requests = [];
@@ -92,8 +146,10 @@ test('native reasoning metadata is validated and passed to the actual activation
 test('connectivity checks make a real route call, retain failure reasons, disable failed defaults, and can recover', async t => {
   const { adapter, services } = setup(); const store = new Store(':memory:'); t.after(() => store.close()); adapter.company.store = store;
   const input = { provider: 'spawn', model: 'deepseek-flash', llmProvider: 'deepseek' }; let calls = 0;
+  services.agentDefaultModel.currentSelection = () => ({ provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'low' });
   services.llm.stream = async function* (request) { calls++; assert.deepEqual(request.tools, []); assert.equal(request.maxTokens, 64); throw new Error('HTTP 401 with secret api_key=do-not-leak'); };
   const failure = await adapter.probeModel(input); assert.equal(calls, 1); assert.equal(failure.status, 'unavailable'); assert(failure.reason.includes('401')); assert(!JSON.stringify(failure).includes('do-not-leak'));
+  assert.equal(failure.probedEffort, 'low');
   assert.equal(adapter.activeProbes, 0); await assert.rejects(adapter.choose(input), { code: 'MODEL_UNAVAILABLE' });
   services.llm.stream = async function* () { calls++; yield { type: 'finish', reason: 'stop' }; };
   const success = await adapter.probeModel(input); assert.equal(calls, 2); assert.equal(success.status, 'available'); assert.equal((await adapter.choose(input)).name, 'spawn');

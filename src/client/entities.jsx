@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { api } from './api.js';
 import { GithubPanel } from './github.jsx';
+import { taskConstraints } from './task-route.jsx';
 import { ActionButton, CollapsibleText, Field } from './components.jsx';
 import { entityDeletionReason, entityTasks } from '../core/entity-actions.js';
 import { goalContractCapacityMessage, OPTIONAL_COST_WAIT } from '../core/task-actions.js';
@@ -558,12 +559,15 @@ function PlanProposal({ goal, task, plan, data, act, busy }) {
       {plan.proposalTasks.map(node => {
         const intent = cost?.intent.nodes.find(item => item.key === node.key);
         const estimate = cost?.estimate?.tasks.find(item => item.key === node.key)?.estimate;
+        const requirements = taskConstraints(node.requirements);
         return <div key={node.key} className="acms-change-diff">
           <b>{node.title}</b>
           {node.description !== node.title && <p className="acms-preserve">{node.description}</p>}
           <p className="acms-preserve">验收要求 · {node.acceptance ?? plan.goalAcceptance}</p>
           <p>前置任务 · {node.dependencies.map(key => plan.proposalTasks.find(item => item.key === key)?.title ?? key).join('、') || '无'}</p>
           {node.assignee && <p>拟执行人员 · {data.agents.find(agent => agent.id === node.assignee)?.name ?? node.assignee}</p>}
+          {requirements && <p>任务模型与能力要求 · {requirements}</p>}
+          {node.requirements?.rationale && <p className="acms-preserve">任务选路理由 · {node.requirements.rationale}</p>}
           {intent && <p>{intent.importance === 'required' ? '必做' : intent.importance === 'optional' ? '可选' : '分类待补充'}
             {estimate && !cost.selectedKeys.includes(node.key) && ' · 已延期'}
             {estimate ? ` · 估算 ${usdFromMicros(estimate.micros)} · ${estimate.route?.model ?? '派发时确定模型'} · ${estimate.basis}` : ' · 估算未知'}</p>}

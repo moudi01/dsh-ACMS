@@ -127,6 +127,9 @@ export class Engine {
       if (previous.cleanupUncertain && fact.cleanupConfirmed !== true) {
         fact.status = 'unknown'; fact.reason = previous.cleanupError || 'Prior process tree cleanup is still unconfirmed'; delete fact.result;
       }
+      if (fact.status === 'completed' && fact.cleanupConfirmed && fact.reportedRoute && !previous.reportedRoute) {
+        previous = this.store.transaction(() => this.store.put('attempts', { ...previous, reportedRoute: fact.reportedRoute }));
+      }
       // Account for the execution whether or not its business result can still
       // be applied. Keep the usage once on the attempt, not in recovery events.
       if (fact.meteredUsage || fact.undispatchedRunKey || fact.reroutedTurn) {
@@ -709,6 +712,11 @@ export class Engine {
       authorization = admission.authorization;
       const onAccepted = (taskPrompt) => this.store.transaction(() => {
         this.fenced();
+        const received = this.store.require('attempts', attempt.id);
+        if (received.selection?.chosen && !received.submittedRoute) {
+          const { provider, llmProvider, model, reasoningEffort } = received.selection.chosen;
+          this.store.put('attempts', { ...received, submittedRoute: { provider, llmProvider, model, reasoningEffort } });
+        }
         if (continuation && typeof taskPrompt?.runKey === 'string') {
           const saved = this.store.require('attempts', attempt.id);
           assert(saved.execution?.runKey === taskPrompt.runKey, 'RECOVERY_IDENTITY', '任务提示回执的执行身份已变化');
