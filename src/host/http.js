@@ -1,8 +1,10 @@
+import { manageMembers, memberDirectory } from '../core/project-members.js';
+import { readArtifactBytes } from './artifact-bytes.js';
 import { attachmentLimits } from '../core/owner-attachment-limits.js';
 import { bridgeState } from '../core/event-bridge.js';
 import { promises as fs } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { assert, digest, OWNER } from '../core/util.js';
+import { assert, OWNER } from '../core/util.js';
 import { ACTIVITY_MAX_LIMIT } from '../core/activity.js';
 import { executionCapacity } from '../core/execution-capacity.js';
 import { browseDirectories } from './directories.js';
@@ -80,6 +82,8 @@ export function createRoutes(runtime) {
     dataDir: runtime.dataDir,
   } });
   const handlers = {
+    '/api/acms/members': async request => request.method === 'POST' ? json(manageMembers(company.store, await body(request))) :
+      json({ members: memberDirectory(company.store), portalUrl: runtime.memberUrl?.() ?? null }),
     '/api/acms/exceptions': async request => {
       const params = new URL(request.url).searchParams;
       if (request.method === 'POST') {
@@ -267,19 +271,7 @@ export function createRoutes(runtime) {
       assert(artifactId, 'INVALID_INPUT', 'Artifact id is required');
       const artifact = company.store.get('artifacts', artifactId);
       assert(artifact, 'NOT_FOUND', 'Artifact not found');
-      const limit = company.policy().maxArtifactBytes;
-      assert(Number.isSafeInteger(artifact.bytes) && artifact.bytes >= 0, 'ARTIFACT_CORRUPT', 'Artifact record has an invalid byte count');
-      assert(artifact.bytes <= limit, 'ARTIFACT_TOO_LARGE', 'Artifact exceeds the company size limit');
-      let stat;
-      try { stat = await fs.stat(artifact.blob); }
-      catch { assert(false, 'ARTIFACT_MISSING', 'Artifact blob is missing'); }
-      assert(stat.isFile() && stat.size === artifact.bytes, 'ARTIFACT_CORRUPT', 'Artifact byte count does not match its record');
-      let bytes;
-      try { bytes = await fs.readFile(artifact.blob); }
-      catch { assert(false, 'ARTIFACT_MISSING', 'Artifact blob is missing'); }
-      assert(bytes.length === artifact.bytes, 'ARTIFACT_CORRUPT', `Artifact byte count mismatch: expected ${artifact.bytes}, found ${bytes.length}`);
-      assert(bytes.length <= limit, 'ARTIFACT_TOO_LARGE', 'Artifact exceeds the company size limit');
-      if (artifact.hash) assert(digest(bytes.toString('base64')) === artifact.hash, 'ARTIFACT_CORRUPT', 'Artifact content does not match its recorded digest');
+      const bytes = await readArtifactBytes(company, artifact);
       const filename = downloadName(artifact.path);
       return new Response(bytes, { status: 200, headers: {
         'content-type': downloadMime(artifact.path), 'content-length': String(bytes.length),
@@ -289,7 +281,7 @@ export function createRoutes(runtime) {
       } });
     },
   };
-  return Object.entries(handlers).map(([path, handler]) => ({ path, methods: ['/api/acms/conversation','/api/acms/github','/api/acms/owner-reminders','/api/acms/exceptions'].includes(path) ? ['GET', 'POST'] : ['/api/acms/command', '/api/acms/model-details', '/api/acms/model-check', '/api/acms/pairing', '/api/acms/composition/archive', '/api/acms/composition/merge-preview', '/api/acms/artifact-links'].includes(path) ? ['POST'] : ['GET'], requestBody: 'buffered', fetch: async request => {
+  return Object.entries(handlers).map(([path, handler]) => ({ path, methods: ['/api/acms/members','/api/acms/conversation','/api/acms/github','/api/acms/owner-reminders','/api/acms/exceptions'].includes(path) ? ['GET', 'POST'] : ['/api/acms/command', '/api/acms/model-details', '/api/acms/model-check', '/api/acms/pairing', '/api/acms/composition/archive', '/api/acms/composition/merge-preview', '/api/acms/artifact-links'].includes(path) ? ['POST'] : ['GET'], requestBody: 'buffered', fetch: async request => {
     try { return await handler(request); } catch (e) {
       const status = e.code === 'GITHUB_HTTP' ? e.details.status : e.code === 'GITHUB_UNAVAILABLE' ? 503 :
         e.code === 'ARTIFACT_TOO_LARGE' ? 413 : e.code === 'ARTIFACT_MISSING' ? 410 : ['NOT_FOUND'].includes(e.code) ? 404

@@ -316,7 +316,7 @@ export class Store {
   event(type, entityId, body, actor, options = {}) {
     assert(this.inTransaction, "TRANSACTION_REQUIRED", "Events and domain state must commit together");
     const at = now(); const principal = actor?.id ?? "system";
-    const principalKind = ["owner", "agent", "system", "user-agent"].includes(actor?.kind) ? actor.kind : principal === "scheduler" ? "system" : "agent";
+    const principalKind = ["owner", "agent", "system", "user-agent", "member"].includes(actor?.kind) ? actor.kind : principal === "scheduler" ? "system" : "agent";
     const onBehalfOf = actor?.kind === "user-agent" && actor.onBehalfOf ? JSON.stringify(actor.onBehalfOf) : null;
     // Freeze the acting agent's role/name in the event itself. The live agent
     // record can be edited later; the log must answer "who did this then".
@@ -478,7 +478,7 @@ export class Store {
       if (options.precheck) {
         const checked = options.precheck();
         assert(!checked || typeof checked.then !== "function", "ASYNC_TRANSACTION", "Authorization precheck must be synchronous");
-      } else assert(actor?.kind !== "user-agent", "PRECHECK_REQUIRED", "External writes require a synchronous authorization precheck");
+      } else assert(!["user-agent","member"].includes(actor?.kind), "PRECHECK_REQUIRED", "External writes require a synchronous authorization precheck");
       const previous = this.db.prepare("SELECT * FROM commands WHERE id=?").get(requestId);
       if (previous) {
         replayed = true;

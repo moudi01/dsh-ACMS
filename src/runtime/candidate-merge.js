@@ -168,7 +168,7 @@ async function changes(goal, target, checkout, invoke) {
   return { total: parts.length / 2, items };
 }
 
-export async function previewCandidateMerge(company, workspaces, input, signal) {
+export async function previewCandidateMerge(company, workspaces, input, signal, { actor = OWNER, authorize } = {}) {
   const ref = basisRef(input.basisRef);
   const targetMode = input.targetMode ?? 'new';
   assert(['new', 'bare', 'checkout'].includes(targetMode), 'INVALID_INPUT', '请选择支持的候选交付方式。');
@@ -196,6 +196,7 @@ export async function previewCandidateMerge(company, workspaces, input, signal) 
     if (targetMode === 'new') await verifyNewBranch(target, targetRef, invoke);
     signal?.throwIfAborted();
     return company.store.transaction(() => {
+      authorize?.();
       const current = company.store.require('goals', goal.id);
       assert(candidateMergeMatches(company, current, { selection, policy, targetMode }) && !candidateMergeActive(current.candidateMerge),
         'STALE_CANDIDATE_CONFIRMATION', '候选、项目授权或确认状态在预览期间变化，请重新预览。');
@@ -205,7 +206,7 @@ export async function previewCandidateMerge(company, workspaces, input, signal) 
       if (requiresDeliveryApproval(current)) request.approvalFingerprint = deliveryApprovalFingerprint(request);
       company.store.put('goals', { ...current, candidateMerge: request });
       company.store.event('goal.candidate_merge.previewed', goal.id, { previewId: request.id, selection, targetRef,
-        basisRef: ref, basisHead: target.basisHead, ...(targetMode !== 'new' ? { targetMode, targetRoot: target.targetRoot } : {}) }, OWNER, { goalId: goal.id });
+        basisRef: ref, basisHead: target.basisHead, ...(targetMode !== 'new' ? { targetMode, targetRoot: target.targetRoot } : {}) }, actor, { goalId: goal.id });
       return request;
     });
   } finally { await removeTemporary(directory, parent); }

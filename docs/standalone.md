@@ -30,6 +30,8 @@ node scripts/acms-standalone.mjs node --config /home/alice/acms-config.json
 
 `init` 返回 `projectId`、`templateId`、`ruleId`、`credentialFile` 和 `discoveryFile`。相同配置可重复初始化并沿用已有凭据。首次初始化意外中断后可在原目录重试；初始化器核对未完成数据库与凭据文件的身份，保留其他数据。已有 DSH 数据库不能用于此入口。宿主先取得调度器租约，再在回环接口监听动态端口，并将 v1 `baseUrl` 写入发现文件。节点独占本地执行锁，持久登记节点 ID、能力和会话身份。同一安装同时最多运行一个宿主、一个节点。
 
+拥有数据目录权限的本机管理者可通过 `members` 命令邀请独立身份，并按项目授予查看、操作和审批权限。成员工作台与回环 API 共用监听端口，可从发现文件定位。[项目成员管理](project-members.md)
+
 ## 提交和领取
 
 从发现文件读取 `baseUrl`，从凭据文件读取 Bearer 令牌。向 `<baseUrl>/bridge/events` POST 下列 JSON，同时设置 `Content-Type: application/json` 和 `Authorization: Bearer <令牌>`。

@@ -80,6 +80,31 @@ test('standalone host and local node verify work, cancel safely, and recover acr
   const attempt = store.require('attempts', initial.id);
   assert.equal(factFor(context, { ...attempt, contextKey: 'wrong' }).status, 'unknown');
   assert.equal(factFor(context, { ...attempt, nodeJobKey: 'wrong' }).status, 'unknown');
+  // A local owner can manage scoped human access without a DSH owner panel.
+  const inputPath = path.join(root, 'member-request.json');
+  async function members(input) {
+    if (input) await fs.writeFile(inputPath, JSON.stringify({ requestId: randomUUID(), ...input }));
+    const args = [cli, 'members', '--config', configFile, ...(input ? ['--input', inputPath] : [])];
+    const result = spawnSync(process.execPath, args, { encoding:'utf8', windowsHide:true });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+  const invitation = await members({action:'invite',name:'文件核验成员',grants:[{projectId:installation.projectId,permissions:['operate']}]});
+  const {baseUrl: agentUrl} = JSON.parse(await fs.readFile(installation.discoveryFile, 'utf8'));
+  const memberUrl = new URL('/members/api', agentUrl);
+  const post = (body, session) => fetch(memberUrl, {method:'POST',headers:{'content-type':'application/json',
+    ...(session && {authorization:'Bearer ' + session})},body:JSON.stringify(body)});
+  const credentials = await (await post({action:'accept',key:invitation.invite})).json();
+  const create = await post({action:'command',name:'goal.create',requestId:randomUUID(),args:{
+    projectId:installation.projectId,title:'核验成员文件',description:'核验已配置的项目输入',acceptance:'归档和 SHA-256 一致'}}, credentials.session);
+  assert.equal(create.status, 200);
+  const created = await create.json();
+  await wait(() => goal(created.id).status === 'succeeded', 'member goal uses the installed node workflow');
+  assert.equal(jobsFor(created.id)[0].receipt.sha256, hash);
+  const directory = await members();
+  const member = directory.members.find(m => m.id === invitation.member.id);
+  await members({ action:'remove',memberId:member.id,revision:member.revision });
+  assert.equal((await fetch(memberUrl,{headers:{authorization:'Bearer '+credentials.session}})).status, 401);
   await fs.unlink(path.join(projectRoot, inputFile));
   const missing = await submit();
   await wait(() => work(missing)?.status === 'blocked', 'missing input requires an operator');

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { memberFixture } from './member-fixture.js';
 import { captureGoalEvents } from './event-bridge-fixture.js';
 import { reminderFor } from '../src/host/reminder-events.js';
 import assert from 'node:assert/strict';
@@ -356,6 +357,32 @@ async function checkpointReader(t, { f, goal }) {
     return (await response.json()).value;
   };
 }
+
+test('a project approver previews and applies the exact checked candidate through the member portal', async t => {
+  const s = await setup(t, { deliveryApproval: true });
+  const { f, goal, project } = s;
+  const portal = await memberFixture(t, f);
+  const grants = [{ projectId: project.id, permissions: ['approve'] }];
+  const member = await portal.join(grants);
+  await f.start();
+  await s.ready();
+  const selected = (await portal.api(member.session, null, { projectId: project.id })).goals.find(g => g.id === goal.id).candidate;
+  const preview = await portal.api(member.session, { action: 'preview', goalId: goal.id, version: selected.version,
+    deliveryHash: selected.deliveryHash, basisRef });
+  const { status, summary, checks, ...subject } = preview;
+  assert.equal(status, 'previewed');
+  assert(checks.length > 0);
+  assert(summary.total > 0);
+  await absent(f.source, preview.targetRef);
+  const write = { action: 'command', name: 'goal.candidate_merge.approve', requestId: randomUUID(),
+    args: { id: goal.id, ...subject, reason: '已核对本次候选和目标分支' } };
+  await portal.api(member.session, write);
+  await s.waitMerge('applied');
+  assert.equal(await git(f.source, 'rev-parse', preview.targetRef + '^{tree}'), selected.tree);
+  const audit = f.store.require('deliveryApprovals', preview.previewId);
+  assert.deepEqual(audit.by, {kind:'member',id:member.member.id});
+  assert.equal(audit.fingerprint, preview.approvalFingerprint);
+});
 
 test('required delivery approval audits the exact new branch and survives restart without writing early', async t => {
   const s = await setup(t, { deliveryApproval: true });

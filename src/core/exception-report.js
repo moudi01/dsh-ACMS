@@ -3,7 +3,7 @@ import { redactActivityText } from './activity.js';
 import { exceptionEventTypes as eventTypes } from './exception-blocks.js';
 
 export const exceptionTypes = ['blocked', 'failure', 'rework', 'cleanup'];
-const knownActors = new Set(['agent', 'owner', 'system', 'user-agent']);
+const knownActors = new Set(['agent', 'owner', 'system', 'user-agent', 'member']);
 const closed = new Set(['cancelled', 'deleted', 'archived', 'deferred']);
 const blockLabels = { human: '等待所有者补充材料', execution: '执行条件未满足', integration: '等待集成处理', environment: '等待执行环境恢复',
   budget: '等待运行额度', 'cost-budget': '等待费用授权', 'plan-approval': '等待计划批准', dependency: '等待依赖交付',
@@ -25,7 +25,7 @@ const readRows = (db, collection, keys, condition = '', bindings = []) => db.pre
   keys.split(' ').map(key => "json_extract(body,'$." + key + "') AS \"" + key + "\"").join(',') +
   ' FROM entities WHERE collection=? ' + condition + ' ORDER BY rowid').all(collection,...bindings);
 const byId = rows => new Map(rows.map(row => [row.id,row]));
-const actor = event => event ? { kind: knownActors.has(event.principal_kind) ? event.principal_kind : 'unknown', id: event.actor ?? null } : { kind: 'unknown', id: null };
+const actor = event => event ? { kind: knownActors.has(event.principal_kind) ? event.principal_kind : 'unknown', id: event.actor ?? null, ...(event.on_behalf_of && { onBehalfOf: JSON.parse(event.on_behalf_of) }) } : { kind: 'unknown', id: null };
 const fact = (action, reason, at, event, refs = {}) => ({ action, reason, at, actor: actor(event), ...(event && { eventSeq: event.seq }), ...refs });
 function project(store) {
   const db = store.db;
@@ -56,7 +56,7 @@ function project(store) {
   // credentials, review findings and attachments never enter this projection.
   const fields = ['status','decision','taskId','fact.status','fact.cleanupConfirmed','reviewTaskId','integrationId','episode','number','head','version','contractVersion'];
   const subjects = JSON.stringify([...new Set([...taskIds,...attempts.keys()])]);
-  const events = db.prepare('SELECT seq,at,type,entity_id,goal_id,actor,principal_kind,' +
+  const events = db.prepare('SELECT seq,at,type,entity_id,goal_id,actor,principal_kind,on_behalf_of,' +
     fields.map(key => "json_extract(body,'$." + key + "') AS \"" + key + "\"").join(',') +
     ' FROM events WHERE type IN (' + eventTypes.map(() => '?').join(',') + ') AND (' +
     "entity_id IN (SELECT value FROM json_each(?)) OR type IN ('goal.github.check_failed','goal.github.check_cleared','goal.cancelled','goal.contract.changed') " +
@@ -283,13 +283,13 @@ function dateLimit(params, name) {
 }
 function safeId(value) {
   if (!value || ['owner','scheduler','manager','worker','reviewer','system'].includes(value)) return value;
-  if (/^(task|attempt|verification|integration|project|goal|agent)_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value)) return value;
+  if (/^(task|attempt|verification|integration|project|goal|agent|member|delegate)_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value)) return value;
   return 'ref_' + digest(value).slice(0,24);
 }
 function safeFact(record) {
   const { action,reason,at,actor,eventSeq,pullNumber,head,candidateVersion } = record;
   const result = { action,reason,at: Number.isFinite(Date.parse(at)) ? new Date(at).toISOString() : null,
-    actor: {kind: actor.kind,id: safeId(actor.id)} };
+    actor: {kind: actor.kind,id: safeId(actor.id), ...(actor.onBehalfOf && {onBehalfOf: {kind: actor.onBehalfOf.kind,id: safeId(actor.onBehalfOf.id)}})} };
   if (Number.isSafeInteger(eventSeq)) result.eventSeq = eventSeq;
   if (Number.isSafeInteger(pullNumber)) result.pullNumber = pullNumber;
   for (const key of ['attemptId','executorId','verificationId','reviewTaskId','integrationId'])

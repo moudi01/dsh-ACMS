@@ -187,7 +187,7 @@ export class GithubIntegration {
         if (goal.deliveryApproval) {
           const local = goal.candidateMerge;
           assert(local?.status === 'applied' && approvedDelivery(company, goal, local) && digest(local.selection) === digest(selected),
-            'DELIVERY_APPROVAL_REQUIRED', '请先完成本版候选的所有者交付审批。');
+            'DELIVERY_APPROVAL_REQUIRED', '请先完成本版候选的人工交付审批。');
         }
         return { candidate: goal.composition, selected };
       };

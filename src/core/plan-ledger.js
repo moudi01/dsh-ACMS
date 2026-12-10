@@ -107,7 +107,7 @@ function releaseProposal(company, goal, task, plan, manager, decision = null, re
   const { records } = materializePlan(company, task, orderNodes(cost?.tasks ?? plan.proposalTasks), manager, plan.rationale);
   const fields = { approvalStatus: 'approved', nodes: records, acceptedAt: decision?.at ?? now(),
     ...(decision ? { ownerDecision: decision } : {}),
-    ...(cost ? { costRelease: { kind: decision ? 'owner' : 'automatic', balance: cost.balance } } : {}) };
+    ...(cost ? { costRelease: { kind: decision ? (decision.kind === 'member-decision' ? 'member' : 'owner') : 'automatic', balance: cost.balance } } : {}) };
   store.put('tasks', { ...task, status: 'succeeded', blocker: null });
   acceptedPlanEvent(store, task, { ...plan, ...fields }, manager, plan.summary);
   return fields;
@@ -223,7 +223,8 @@ export function releaseSettledPlanningBills(engine) {
 }
 
 export function decidePlanApproval(company, args, actor, executor) {
-  assert(actor.kind === 'owner', 'OWNER_REQUIRED', '只有所有者可以决定计划审批。');
+  if (actor.kind === 'member') company.authorize(actor, 'plan.approval.decide', args);
+  else assert(actor.kind === 'owner', 'OWNER_REQUIRED', '此计划需要人类审批。');
   const { store } = company;
   const action = args.action;
   assert(['approve', 'reject', 'revise'].includes(action), 'INVALID_INPUT', '请选择批准、拒绝或退回修改。');
@@ -240,7 +241,7 @@ export function decidePlanApproval(company, args, actor, executor) {
   const { goal, task, attempt } = currentProposalState(company, plan);
   const reopening = action === 'revise' && plan.approvalStatus === 'rejected';
   assert(plan.approvalStatus === 'pending' || reopening, 'STALE_PLAN_APPROVAL', '此提案已作决定，请查看当前版本。');
-  const decision = { kind: 'owner-decision', by: actor.id, action, reason, at: now(), fingerprint: plan.fingerprint,
+  const decision = { kind: actor.kind === 'member' ? 'member-decision' : 'owner-decision', by: actor.id, action, reason, at: now(), fingerprint: plan.fingerprint,
     generation: plan.generation, goalContractVersion: plan.goalContractVersion };
   let fields;
   if (action === 'approve') {
@@ -252,7 +253,7 @@ export function decidePlanApproval(company, args, actor, executor) {
     fields = reopening ? { revisionRequest: decision } : { approvalStatus: 'returned', ownerDecision: decision };
   } else {
     if (task.blocker.awaitingPlanningBill) store.put('tasks', { ...task,
-      blocker: { kind: 'plan-approval', planId: plan.id, reason: '所有者已拒绝此计划，可退回重新规划。' } });
+      blocker: { kind: 'plan-approval', planId: plan.id, reason: '此计划已被拒绝，可退回重新规划。' } });
     fields = { approvalStatus: 'rejected', ownerDecision: decision };
   }
   const saved = store.put('plans', { ...plan, ...fields });
