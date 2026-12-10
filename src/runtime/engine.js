@@ -4,7 +4,7 @@ import path from 'node:path';
 import { assert, id, now, parseResult, digest, SYSTEM, OWNER, TERMINAL } from '../core/util.js';
 import { prepareTaskPrompt } from './prompt.js';
 import { assertTaskReviewContextCurrent, prepareTaskReviewContext } from './review-context.js';
-import { publishDispatchMaterials, verifyCollaboration, verifyDispatchCollaboration, verifyDispatchMaterials } from './collaboration.js';
+import { publishDispatchMaterials, verifyCollaboration, verifyDispatchCollaboration, verifyDispatchMaterials, verifyDispatchOwnerAttachments } from './collaboration.js';
 import { assertContextFits, effectiveContextBudget } from '../core/context-budget.js';
 import { assertManagerContextCurrent, managerTaskContext } from './manager-task-context.js';
 import { selectionBlocked } from '../core/model-selection.js';
@@ -610,8 +610,13 @@ export class Engine {
         return;
       }
       preparingWorkspace = true;
-      const workspace = await this.workspaces.prepare(task, { ...attempt, signal: controller.signal });
-      preparingWorkspace = false;
+      let workspace, mountFailure;
+      try { workspace = await this.workspaces.prepare(task, { ...attempt, signal: controller.signal }); }
+      catch (error) {
+        if (!error.preparedWorkspace) throw error;
+        workspace = error.preparedWorkspace;
+        mountFailure = error;
+      }
       this.store.transaction(() => {
         this.fenced(); task = this.store.require('tasks', task.id);
         assert(task.activeAttemptId === attempt.id, 'STALE_RESULT', 'Workspace belongs to an obsolete attempt');
@@ -620,6 +625,8 @@ export class Engine {
         task = this.store.put('tasks', { ...task, workspace });
         attempt = this.store.put('attempts', { ...this.store.require('attempts', attempt.id), workspace });
       });
+      if (mountFailure) throw mountFailure;
+      preparingWorkspace = false;
       controller.signal.throwIfAborted();
       task = this.currentAttemptTask(attempt);
       if (preparation) {
@@ -692,6 +699,7 @@ export class Engine {
           assert(currentBudget.limitBytes === contextBudget.limitBytes && currentBudget.retention === contextBudget.retention,
             'ROUTE_PREFLIGHT_STALE', '上下文预算已变化，需要重新准备本轮派发。');
           verifyDispatchMaterials(current.workspace, promptContext.materials);
+          verifyDispatchOwnerAttachments(current.workspace);
         }
         // Preparation and adapter setup can consume the remaining shared runtime between ticks.
         if (!attempt.costDeferralRequestId && goalRuntimeSpent(goal, this.store.runningAndPreparingAttempts()) >= goalRuntimeLimit(goal, this.company.policy())) {
@@ -739,7 +747,7 @@ export class Engine {
           const { provider, llmProvider, model, reasoningEffort } = received.selection.chosen;
           submittedRoute = { provider, llmProvider, model, reasoningEffort };
         }
-        this.store.put('attempts', { ...received, promptContext: confirmed, ...(submittedRoute ? { submittedRoute } : {}) });
+        this.store.put('attempts', { ...received, promptContext: confirmed, ...(received.workspace?.ownerAttachments?.length ? { ownerAttachments: received.workspace.ownerAttachments } : {}), ...(submittedRoute ? { submittedRoute } : {}) });
         if (continuation && typeof taskPrompt?.runKey === 'string') {
           const saved = this.store.require('attempts', attempt.id);
           assert(saved.execution?.runKey === taskPrompt.runKey, 'RECOVERY_IDENTITY', '任务提示回执的执行身份已变化');
@@ -1169,7 +1177,8 @@ export class Engine {
     assert(checksPassed, 'CHECK_FAILED', `Configured acceptance checks failed: ${collected.checks.filter(c => !c.passed).map(c => `${c.id}: ${c.reason || c.stderr || c.stdout || c.code}`).join('\n').slice(0, 6000)}`, { checks: collected.checks });
     this.store.transaction(() => {
       task = this.currentAttemptTask(attempt, true);
-      task = this.store.put('tasks', { ...task, deliveryGeneration: attempt.taskGeneration, artifactIds: collected.artifacts.map(a => a.id), artifactHash: collected.hash, changeSet: collected.changeSet,
+      task = this.store.put('tasks', { ...task, deliveryGeneration: attempt.taskGeneration,
+        ...(task.workspace?.ownerAttachments?.length || task.deliveryOwnerAttachments ? { deliveryOwnerAttachments: task.workspace?.ownerAttachments ?? [] } : {}), artifactIds: collected.artifacts.map(a => a.id), artifactHash: collected.hash, changeSet: collected.changeSet,
         gitDeliveryInputHash: collected.gitDeliveryInputHash, ...(collected.copyDeliveryInputHash ? { copyDeliveryInputHash: collected.copyDeliveryInputHash } : {}),
         summary: output.summary ?? '', status: 'integrating', integrationPending: true, lastAuthorId: attempt.agentId });
       this.finishAttempt(attempt, 'completed', output.summary);
@@ -1292,6 +1301,11 @@ export class Engine {
         this.store.put('tasks', { ...task, attempts: previousAttempts });
         this.block(task, 'human', '配对 Codex 的原任务线程仍在运行或未确认空闲，本次派发已停止。',
           `请核对配对端的原任务线程 ${error.threadId}，并在其空闲后恢复此任务。`);
+        return;
+      }
+      if (!aborted && !stopped && !this.closing && (error.code === 'ATTACHMENT_CONTENT' || error.preparedWorkspace)) {
+        const held = this.store.put('tasks', { ...task, attempts: previousAttempts, retryAt: null });
+        this.blockForOwner(held, 'owner-attachments', error.message, '请恢复附件版本或在回复中提交同名替代材料。');
         return;
       }
       if (!aborted && !stopped && !this.closing && error.code === 'CONTEXT_BUDGET_EXCEEDED') {

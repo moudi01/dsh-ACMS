@@ -46,7 +46,8 @@ export async function apply(ctx, config = {}) {
   }
   const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] };
   ctx.tools.register({ name: 'acms_status', description: 'Read ACMS company goals, tasks, pending interactions and available execution providers. Task success requires artifact verification and independent review.', parameters: { type: 'object', additionalProperties: false, properties: {} }, output, isConcurrencySafe: () => true,
-    execute: async () => JSON.stringify({ ...company.snapshot(), providers: adapter.providers() }) });
+    execute: async () => JSON.stringify({ ...company.snapshot(), providers: adapter.providers() },
+      (key, value) => ['attachments', 'ownerAttachments', 'reviewOwnerAttachments', 'deliveryOwnerAttachments'].includes(key) ? undefined : value) });
   ctx.tools.register({ name: 'acms_manage', description: 'Manage ACMS from an authorized ACMS agent. Identity is derived from the live activation, never from arguments. Owner-only boundaries and new top-level goals must be changed in the ACMS panel.', parameters: { type: 'object', additionalProperties: false, required: ['requestId', 'command', 'args'], properties: { requestId: { type: 'string' }, command: { type: 'string' }, args: { type: 'object' } } }, output, isConcurrencySafe: () => true,
     execute: async (input, exec) => {
       const attempt = store.list('attempts').find(a => a.childId === exec.agent?.id && a.status === 'running');

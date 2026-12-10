@@ -1,3 +1,4 @@
+import { attachmentBytes, assertAttachmentSet, mergeAttachments, saveOwnerAttachments, taskAttachmentRefs } from './owner-attachments.js';
 import { assert, id, now, text, integer, clone, OWNER, SYSTEM, TERMINAL, digest, packageName } from './util.js';
 import { canReconcileTask, goalContractCapacityMessage, goalTaskCount, integrationPending, reviewCancellation, taskDeletionReason, taskPurgeReason } from './task-actions.js';
 import { isLiveAttempt } from './entity-actions.js';
@@ -322,7 +323,9 @@ export class Company {
     const deliveryMode = deliveryApproval ? GIT_COMPOSITION : args.deliveryMode;
     assert(!approvalRequired || args.plan !== false || actor.kind === 'owner', 'OWNER_REQUIRED', '启用计划审批后，只有所有者可创建无需规划的手工目标。');
     const constraints = options.constraints ?? [];
-    let goal = this.store.put("goals", { id: id("goal"), title: text(args.title, "title", 300), description: text(args.description, "description"), acceptance: text(args.acceptance, "acceptance"), projectId: args.projectId, templateId: template.id, templateSnapshot: clone(template), status: args.plan === false ? "active" : "planning", contractVersion: 1, runtimeMs: 0, priority: integer(args.priority ?? 50, "priority", 0, 100), ...(deliveryMode ? { deliveryMode } : {}),
+    const goalId = id('goal');
+    const attachments = saveOwnerAttachments(this.store, actor, args.attachments, { source: 'goal', sourceId: goalId, projectId: project.id, goalId });
+    let goal = this.store.put("goals", { id: goalId, ...(attachments.length ? { attachments } : {}), title: text(args.title, "title", 300), description: text(args.description, "description"), acceptance: text(args.acceptance, "acceptance"), projectId: args.projectId, templateId: template.id, templateSnapshot: clone(template), status: args.plan === false ? "active" : "planning", contractVersion: 1, runtimeMs: 0, priority: integer(args.priority ?? 50, "priority", 0, 100), ...(deliveryMode ? { deliveryMode } : {}),
       ...(deliveryApproval ? { deliveryApproval: { project: project.deliveryApproval === true, template: template.deliveryApproval === true } } : {}),
       ...(options.source ? { source: options.source } : {}), ...(constraints.length ? { constraints } : {}) });
     if (args.costLimitUsd !== undefined) createGoalCostBudget(this.store, goal.id, args.costLimitUsd, actor, args);
@@ -360,7 +363,7 @@ export class Company {
       assert(actor.kind === 'owner', 'OWNER_REQUIRED', '只有所有者可启用或关闭任务的费率比较。');
       assert(kind === 'work' && typeof args.costRouting === 'boolean', 'INVALID_INPUT', '费率比较仅适用于普通执行任务。');
     }
-    if (actor.kind !== 'system' && !options.trustedOrigin) for (const key of ['workflowSnapshot', 'stageIndex', 'reviewOf', 'reviewArtifactHash', 'reviewedTaskGeneration', 'reviewedContractVersion', 'reviewScope', 'reviewTargets', 'deliveryHash', 'requestedBy', 'origin', 'coordinationOf', 'coordinationKey', 'reviewTaskId', 'reviewRound', 'feedbackHash']) assert(args[key] === undefined, 'SYSTEM_FIELD', `Internal task field cannot be supplied: ${key}`);
+    if (actor.kind !== 'system' && !options.trustedOrigin) for (const key of ['workflowSnapshot', 'stageIndex', 'reviewOf', 'reviewArtifactHash', 'reviewOwnerAttachments', 'reviewedTaskGeneration', 'reviewedContractVersion', 'reviewScope', 'reviewTargets', 'deliveryHash', 'requestedBy', 'origin', 'coordinationOf', 'coordinationKey', 'reviewTaskId', 'reviewRound', 'feedbackHash']) assert(args[key] === undefined, 'SYSTEM_FIELD', `Internal task field cannot be supplied: ${key}`);
     integer(args.priority ?? 50, 'priority', 0, 100);
     const deps = [...new Set(args.dependencies ?? [])];
     for (const dep of [...deps, ...(args.parentId ? [args.parentId] : [])]) {
@@ -377,7 +380,7 @@ export class Company {
       reviewOf: args.reviewOf ?? null, reviewArtifactHash: args.reviewArtifactHash ?? null, status: deps.length ? 'blocked' : 'ready',
       reviewScope: args.reviewScope ?? null, reviewTargets: args.reviewTargets ?? null, deliveryHash: args.deliveryHash ?? null, requestedBy: args.requestedBy ?? null,
       goalContractVersion: contractVersion(goal), usesGoalAcceptance: args.acceptance === undefined,
-      ...(kind === 'review' ? { reviewedTaskGeneration: args.reviewedTaskGeneration ?? null,
+      ...(kind === 'review' ? { ...(args.reviewOwnerAttachments?.length ? { reviewOwnerAttachments: args.reviewOwnerAttachments } : {}), reviewedTaskGeneration: args.reviewedTaskGeneration ?? null,
         reviewedContractVersion: args.reviewedContractVersion ?? contractVersion(goal) } : {}),
       generation: 1, attempts: 0, reworks: 0, priority: args.priority ?? 50,
       longLived: args.longLived ?? false, requiresArtifacts: ['work', 'repair'].includes(kind),
@@ -571,7 +574,7 @@ export class Company {
       goalId: source.goalId, kind: 'review', title: `审查：${source.title}`,
       description: '审查已交付成果。只核对交付物、自动检查结果和验收标准，不评价工作过程。',
       acceptance: source.acceptance, parentId: source.id, reviewOf: source.id,
-      reviewArtifactHash: source.artifactHash, reviewedTaskGeneration: deliveryGeneration(source), reviewedContractVersion: taskContractVersion(source), agentId: reviewer.id, requiresArtifacts: false,
+      reviewOwnerAttachments: source.deliveryOwnerAttachments, reviewArtifactHash: source.artifactHash, reviewedTaskGeneration: deliveryGeneration(source), reviewedContractVersion: taskContractVersion(source), agentId: reviewer.id, requiresArtifacts: false,
       reviewScope: 'task', origin: { kind: 'owner-review-request', decidedBy: null, createdBy: actor.kind, basis: '用户添加审查' },
     }, SYSTEM, { trustedOrigin: true });
     const costChoice = args.costRouting === true ? { costRouting: true } : {};
@@ -671,6 +674,8 @@ export class Company {
     const ids = new Set(tasks.filter(t => t.deletion?.batchId === task.id).map(t => t.id));
     assert(!this.store.list('integrations').some(row => row.candidateMergeId && ids.has(row.taskId) && integrationPending(row)),
       'PURGE_BLOCKED', '候选合入仍在执行或待核对，请等待集成资源释放。');
+    const attachmentHashes = new Set(this.store.list('interactions').filter(i => ids.has(i.taskId))
+      .flatMap(i => (i.attachments ?? []).map(ref => ref.sha256)));
     this.store.remove('tasks', task.id, args.expectedRevision);
     for (const id of ids) if (id !== task.id) this.store.remove('tasks', id);
     for (const collection of ['attempts', 'integrations', 'artifacts', 'verifications', 'interactions', 'actionBatches', 'plans', 'deferredResults']) for (const item of this.store.list(collection)) if (ids.has(item.taskId)) this.store.remove(collection, item.id);
@@ -679,6 +684,9 @@ export class Company {
       const value = JSON.parse(row.result);
       if (value && (ids.has(value.id) || ids.has(value.taskId))) this.store.db.prepare('UPDATE commands SET result=? WHERE id=?').run(JSON.stringify({ id: value.id, purged: true }), row.id);
     }
+    for (const hash of attachmentHashes) this.store.db.prepare(`DELETE FROM owner_attachment_blobs WHERE sha256=?
+      AND NOT EXISTS (SELECT 1 FROM entities e, json_tree(e.body) j WHERE e.collection IN ('goals','tasks','interactions','attempts')
+        AND instr(e.body,?) > 0 AND j.key='sha256' AND j.value=?)`).run(hash, hash, hash);
     this.store.event('task.purged', task.id, { taskIds: [...ids] }, actor);
     for (const agentId of new Set(tasks.filter(t => ids.has(t.id)).map(t => t.agentId))) this.releaseTemporaryAgent(agentId, actor);
     return { id: task.id, goalId: task.goalId, purged: true };
@@ -818,8 +826,13 @@ export class Company {
       assert(additionalRuntimeMs > 0 || used < limit, 'GOAL_BUDGET_EXHAUSTED', '目标累计执行额度仍已用完。请填写追加额度，或先增加公司目标基础额度；修改单次执行时限或仅回复“继续”不能解除此阻塞。');
       if (additionalRuntimeMs) this.saveGoalRuntimeExtension(goal, policy, used, additionalRuntimeMs, actor, { interactionId: interaction.id });
     }
-    const saved = this.store.put('interactions', { ...interaction, status: 'answered', answer: text(args.answer, 'answer'), ...(additionalRuntimeMs ? { additionalRuntimeMs } : {}) }, args.expectedRevision);
-    this.store.put('tasks', { ...task, status: task.status === 'paused' ? 'paused' : 'ready', lastAnswer: saved.answer, integrationPending: task.integrationPending ?? (interaction.kind === 'integration' && !!task.artifactHash), blocker: null, attempts: 0, retryAt: null });
+    const attachments = saveOwnerAttachments(this.store, actor, args.attachments, { source: 'reply', sourceId: interaction.id,
+      projectId: task.projectId, goalId: task.goalId, taskId: task.id });
+    const ownerAttachments = mergeAttachments(task.ownerAttachments, attachments);
+    assertAttachmentSet(ownerAttachments);
+    for (const ref of taskAttachmentRefs(this.store, { ...task, ownerAttachments })) attachmentBytes(this.store, ref);
+    const saved = this.store.put('interactions', { ...interaction, ...(attachments.length ? { attachments } : {}), status: 'answered', answer: text(args.answer, 'answer'), ...(additionalRuntimeMs ? { additionalRuntimeMs } : {}) }, args.expectedRevision);
+    this.store.put('tasks', { ...task, status: task.status === 'paused' ? 'paused' : 'ready', lastAnswer: saved.answer, ...(ownerAttachments.length ? { ownerAttachments } : {}), integrationPending: task.integrationPending ?? (interaction.kind === 'integration' && !!task.artifactHash), blocker: null, attempts: 0, retryAt: null });
     if (interaction.kind === 'budget') this.releaseBudgetWaits(task.goalId, actor, { interactionId: saved.id });
     this.store.event('interaction.answered', interaction.id, { taskId: task.id }, actor); return saved;
   }
