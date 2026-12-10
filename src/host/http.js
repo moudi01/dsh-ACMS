@@ -16,6 +16,7 @@ import { goalCostForecast } from '../core/goal-cost-forecast.js';
 import { taskAttemptHistory } from '../core/panel-attempts.js';
 import { panelEvidence, panelArtifactCounts, panelArtifactLinks } from '../core/panel-evidence.js';
 import { dashboardPage, dashboardSnapshot, workbenchPage } from '../core/panel-dashboard.js';
+import { exceptionReport, exceptionSource, setExceptionThreshold } from '../core/exception-report.js';
 
 const DOWNLOAD_MIME = {
   '.md': 'text/markdown; charset=utf-8', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json; charset=utf-8',
@@ -79,6 +80,17 @@ export function createRoutes(runtime) {
     dataDir: runtime.dataDir,
   } });
   const handlers = {
+    '/api/acms/exceptions': async request => {
+      const params = new URL(request.url).searchParams;
+      if (request.method === 'POST') {
+        const input = await body(request);
+        return json(setExceptionThreshold(company.store, input.blockedMinutes, input.revision));
+      }
+      if (params.has('source')) return json(exceptionSource(company.store, params));
+      const result = json(exceptionReport(company.store, params));
+      if (params.get('export') === '1') result.headers.set('content-disposition',contentDisposition('acms-exceptions.json'));
+      return result;
+    },
     '/api/acms/owner-reminders': async request => {
       const reminders = runtime.reminders;
       assert(reminders, 'NOT_FOUND', '当前宿主未启用本机提醒服务。');
@@ -277,7 +289,7 @@ export function createRoutes(runtime) {
       } });
     },
   };
-  return Object.entries(handlers).map(([path, handler]) => ({ path, methods: ['/api/acms/conversation','/api/acms/github','/api/acms/owner-reminders'].includes(path) ? ['GET', 'POST'] : ['/api/acms/command', '/api/acms/model-details', '/api/acms/model-check', '/api/acms/pairing', '/api/acms/composition/archive', '/api/acms/composition/merge-preview', '/api/acms/artifact-links'].includes(path) ? ['POST'] : ['GET'], requestBody: 'buffered', fetch: async request => {
+  return Object.entries(handlers).map(([path, handler]) => ({ path, methods: ['/api/acms/conversation','/api/acms/github','/api/acms/owner-reminders','/api/acms/exceptions'].includes(path) ? ['GET', 'POST'] : ['/api/acms/command', '/api/acms/model-details', '/api/acms/model-check', '/api/acms/pairing', '/api/acms/composition/archive', '/api/acms/composition/merge-preview', '/api/acms/artifact-links'].includes(path) ? ['POST'] : ['GET'], requestBody: 'buffered', fetch: async request => {
     try { return await handler(request); } catch (e) {
       const status = e.code === 'GITHUB_HTTP' ? e.details.status : e.code === 'GITHUB_UNAVAILABLE' ? 503 :
         e.code === 'ARTIFACT_TOO_LARGE' ? 413 : e.code === 'ARTIFACT_MISSING' ? 410 : ['NOT_FOUND'].includes(e.code) ? 404

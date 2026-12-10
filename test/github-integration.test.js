@@ -12,6 +12,7 @@ import { Store } from '../src/core/store.js';
 import { Company } from '../src/core/domain.js';
 import { candidateMergeSelection } from '../src/core/candidate-confirmation.js';
 import { dashboardSnapshot } from '../src/core/panel-dashboard.js';
+import { exceptionReport } from '../src/core/exception-report.js';
 import { Engine } from '../src/runtime/engine.js';
 import { WorkspaceManager } from '../src/runtime/workspaces.js';
 
@@ -116,6 +117,10 @@ test('Github owner flow recovers one issue, comment and accepted PR and reconcil
     assert.equal(failed.pull.status.review, 'CHANGES_REQUESTED');
     assert.ok(disk.require('goals',goalId).githubFailure.checksUrl.endsWith('/checks?sha=' + head));
     const pending = () => dashboardSnapshot(runtime.company, f.adapter, f.engine.live).pending.items.filter(i => i.kind === 'github');
+    const alarms = (state = 'open') => exceptionReport(disk,new URLSearchParams({ goalId,state,type:'failure' })).rows
+      .filter(r => r.history[0].pullNumber === pr.number);
+    const firstFailure = alarms();
+    assert.equal(firstFailure.length,1);
     assert.equal(pending().length, 1);
     const writes = remote.writes.length;
     await act('refresh', { goalId, ci: 'SUCCESS' });
@@ -138,11 +143,16 @@ test('Github owner flow recovers one issue, comment and accepted PR and reconcil
       episodes.map(() => ['goal.github.check_failed', pr.number, head]));
     assert.equal(new Set(subscription.messages.map(message => message.eventId)).size, 2);
     assert.ok(!JSON.stringify(subscription.messages).includes('fixture-check'));
+    assert.equal(alarms().length,1);
+    assert.notEqual(alarms()[0].id,firstFailure[0].id);
     remote.runId++; remote.ci = 'SUCCESS'; remote.review = 'APPROVED'; remote.state = 'MERGED';
     assert.equal((await act('refresh', { goalId })).pull.status.state, 'MERGED');
     remote.state = 'OPEN'; remote.updatedAt = '2026-11-01T00:00:00Z';
     assert.equal((await act('refresh', { goalId })).pull.status.state, 'MERGED');
     assert.equal(pending().length, 0);
+    assert.equal(alarms().length,0);
+    assert.equal(alarms('resolved').length,2);
+    assert.ok(alarms('resolved').every(r => Number.isSafeInteger(r.history.at(-1).eventSeq)));
     assert.equal(disk.list('tasks').length, count);
     assert.equal(remote.comments.length, 1);
     assert.equal(remote.writes.filter(w => w.route === '/git/refs').length, 1);

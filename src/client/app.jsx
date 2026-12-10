@@ -19,6 +19,7 @@ import { listenReminderTarget } from './reminder-navigation.js';
 import { TaskRouteEvidence, TaskRouteRequirements, fallbackText } from './task-route.jsx';
 import { ConversationWindow } from './conversation.jsx';
 import { AccessPage } from './access.jsx';
+import { ExceptionPage, useExceptionCount } from './exception-page.jsx';
 import { ActivityPage } from './activity.jsx';
 import { useTaskAttempts } from './task-attempts.js';
 import { beginPanelRewind, selectPanelSnapshot } from './panel-snapshot.js';
@@ -27,7 +28,7 @@ import { useWorkbenchPage } from './workbench.js';
 
 const LABEL = { ready: '待执行', blocked: '已阻塞', running: '执行中', preparing: '准备中', reviewing: '待审查', integrating: '集成中', succeeded: '已完成', failed: '失败', paused: '已暂停', stopping: '停止中', cancelled: '已取消', archived: '已归档', deferred: '本轮延期', reconciling: '待核对', completed: '执行结束', interrupted: '已中断', available: '可分配', retired: '已释放', planning: '规划中', active: '进行中', proposed: '提案', pending: '待处理', answered: '已回答', deleted: '已删除' };
 const ROLE = { manager: '管理', worker: '执行', reviewer: '审查' };
-const tabs = [['overview', '公司总览', '◈'], ['activity', '动态日志', '◷'], ['projects', '项目与目标', '▱'], ['tasks', '任务工作台', '▤'], ['agents', '组织管理', '♧'], ['models', '模型列表', '◇'], ['workflows', '目标模板', '⇢'], ['artifacts', '产物与验收', '▧'], ['access', '外部接入', '⇄'], ['settings', '公司设置', '⚙']];
+const tabs = [['overview', '公司总览', '◈'], ['exceptions', '异常与审计', '△'], ['activity', '动态日志', '◷'], ['projects', '项目与目标', '▱'], ['tasks', '任务工作台', '▤'], ['agents', '组织管理', '♧'], ['models', '模型列表', '◇'], ['workflows', '目标模板', '⇢'], ['artifacts', '产物与验收', '▧'], ['access', '外部接入', '⇄'], ['settings', '公司设置', '⚙']];
 const terminal = ['succeeded', 'cancelled', 'archived', 'deferred'];
 const EMPTY_FILTER_OPTIONS = { items: [], next: null };
 const openGoal = goal => !['succeeded', 'cancelled', 'archived'].includes(goal.status);
@@ -165,6 +166,8 @@ export function App() {
   });
   const view = tab === 'overview' || tab === 'tasks' ? 'dashboard' : 'panel';
   const { data, epoch, error, connected, updated, refresh } = useCompany(view);
+  const [exceptionSettingsVersion, setExceptionSettingsVersion] = useState(0);
+  const exceptionCount = useExceptionCount(data?.cursor, exceptionSettingsVersion + epoch);
   const currentEpoch = useRef(epoch);
   currentEpoch.current = epoch;
   const [conversation, setConversation] = useState(null);
@@ -249,7 +252,7 @@ export function App() {
   }, [modal, detailData]);
   return <div className="acms-app">
     <aside className="acms-nav"><div className="acms-brand"><Logo /><div><b>ACMS</b><span>AGENT COMPANY</span></div><small>01</small></div>
-      <div className="acms-nav-label">工作空间</div><nav aria-label="ACMS 主导航">{tabs.map(([key, name, icon]) => <button key={key} data-active={tab === key} onClick={() => { setTab(key); setScope({}); setSelection(null); setEntityView(null); }}><span aria-hidden="true">{icon}</span>{name}{key === 'overview' && questions > 0 && <em>{questions}</em>}</button>)}</nav>
+      <div className="acms-nav-label">工作空间</div><nav aria-label="ACMS 主导航">{tabs.map(([key, name, icon]) => <button key={key} data-active={tab === key} onClick={() => { setTab(key); setScope({}); setSelection(null); setEntityView(null); }}><span aria-hidden="true">{icon}</span>{name}{key === 'exceptions' && exceptionCount > 0 && <em>{exceptionCount}</em>}{key === 'overview' && questions > 0 && <em>{questions}</em>}</button>)}</nav>
       <div className="acms-nav-bottom"><span className={`acms-live ${connected ? 'online' : ''}`}><i />{connected ? '已连接 DSH' : '正在连接'}</span><small>本机运行 · 数据由你掌握</small><div className="acms-owner"><span>你</span><div><b>公司所有者</b><small>Owner · 最高权限</small></div></div></div>
     </aside>
     <main className="acms-main"><header className="acms-topbar"><span>工作空间 <b>/</b> {tabs.find(x => x[0] === tab)?.[1] ?? ({ runs: '当前执行', inbox: '待处理事项' })[tab]}</span><div><span className="acms-sync">{updated ? `更新于 ${updated.toLocaleTimeString('zh-CN', { hour12: false })}` : '正在读取公司状态'}</span><button onClick={refreshPanel}>刷新</button></div></header>
@@ -280,6 +283,7 @@ export function App() {
           <section className="acms-panel"><div className="acms-sectionhead"><h2>最近的执行</h2><span className="acms-muted">执行结束后会自动进入检查与交付</span></div><RunTable attempts={(data.recent ?? data.attempts.slice(-8)).slice().reverse()} data={data} select={selectTask} navigate={navigate} /></section>
         </>}
         {tab === 'projects' && <ProjectsPage data={data} navigate={navigate} select={selectTask} open={open} scope={scope} act={safeAct} busy={busy} onGoal={(projectId, goalId, options = {}) => { setScope({ projectId, goalId, ...(options.completed ? { completed: true } : {}) }); setTab('tasks'); }} />}
+        {tab === 'exceptions' && <ExceptionPage key={epoch} cursor={data.cursor} refresh={exceptionSettingsVersion} changed={() => setExceptionSettingsVersion(n => n + 1)} select={selectTask} navigate={navigate} />}
         {tab === 'activity' && <ActivityPage key={epoch} data={data} select={selectTask} navigate={navigate} updated={updated} open={open} />}
         {tab === 'runs' && <><PageHead title="当前执行" description="占用口径与调度器一致：任务执行、Git 集成、独立对话和模型检测各占一个名额。" /><CapacityPanel capacity={data.runtime.capacity} data={data} select={selectTask} chat={chat} openModels={() => setTab('models')} /><section className="acms-panel"><div className="acms-sectionhead"><h2>任务执行明细</h2><span className="acms-muted">点击任务查看执行详情</span></div><RunTable attempts={active} data={data} select={selectTask} navigate={navigate} /></section></>}
         {tab === 'inbox' && <><PageHead title="待处理事项" description="只处理需要你提供材料或作出决定的分支。" />{!pending.length && <Empty title="暂无待处理事项" />}{pending.map(i => <section className="acms-panel" key={i.id}><button className="text" onClick={() => selectTask(i.taskId)}>{data.tasks.find(t => t.id === i.taskId)?.title}</button><p>{i.question}</p><button onClick={() => open('answer', i)}>查看并回复</button></section>)}</>}

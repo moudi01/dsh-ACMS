@@ -7,6 +7,9 @@ async function request(route, options = {}) {
   return value;
 }
 export const api = {
+  exceptions: (params, signal) => request('exceptions?' + new URLSearchParams(params), { signal }),
+  exceptionThreshold: (blockedMinutes, revision) => request('exceptions', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ blockedMinutes, revision }) }),
   reminders: (query = {}, signal) => request('owner-reminders?' + new URLSearchParams(query), { signal }),
   reminderAction: (input, signal) => request('owner-reminders', { method: 'POST', signal,
     headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) }),
