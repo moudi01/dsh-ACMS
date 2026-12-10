@@ -107,14 +107,14 @@ export function reserveGoalCost(store, attempt, bound, route) {
   return { authorization: row };
 }
 
-export function markGoalCostCleanup(store, attemptId) {
+export function markGoalCostCleanup(store, attemptId, { undispatched = false } = {}) {
   const row = store.get('goalCostAttempts', attemptId);
   if (row?.status !== 'reserved') return;
   const budget = store.require('goalCostBudgets', row.goalId);
   store.put('goalCostAttempts', { ...row, status: 'awaiting-receipt', cleanupConfirmedAt: now() });
   store.put('goalCostBudgets', { ...budget, awaitingReceiptAttempts: budget.awaitingReceiptAttempts + 1,
     ...(row.kind === 'best-effort' ? { bestEffortAttempt: { ...budget.bestEffortAttempt, status: 'awaiting-receipt' } } : {}) });
-  store.event('goal.cost_budget.awaiting_receipt', row.goalId, { attemptId, requiresOwner: row.kind === 'best-effort' }, SYSTEM);
+  store.event('goal.cost_budget.awaiting_receipt', row.goalId, { attemptId, requiresOwner: row.kind === 'best-effort' && !undispatched }, SYSTEM);
 }
 
 export function settleGoalCost(store, attemptId, fact, source = 'executor') {

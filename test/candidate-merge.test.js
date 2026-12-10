@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { captureGoalEvents } from './event-bridge-fixture.js';
 import { reminderFor } from '../src/host/reminder-events.js';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
@@ -363,15 +364,19 @@ test('required delivery approval audits the exact new branch and survives restar
   assert.deepEqual(s.goal.deliveryApproval, { project: true, template: false });
   assert.equal(s.goal.deliveryMode, 'git-composite');
   assert.equal(s.goal.planApproval, undefined);
+  const subscription = captureGoalEvents(f.company, s.goal, ['decision', 'delivery']);
   await f.start();
   await s.ready();
   const completed = f.store.db.prepare("SELECT type,goal_id,body FROM events WHERE goal_id=? AND type='goal.succeeded' ORDER BY seq DESC LIMIT 1").get(s.goal.id);
   const decision = reminderFor(f.company, completed, category => category === 'decisions');
   assert.deepEqual(decision.target, { goalId: s.goal.id });
-  assert.equal(decision.key, reminderFor(f.company, { ...completed, type: 'goal.delivery_approval.required' }, () => true).key);
-  const decisionEvents = f.store.db.prepare("SELECT body FROM events WHERE goal_id=? AND type='goal.delivery_approval.required'").all(s.goal.id);
-  assert.equal(decisionEvents.length, 1);
-  assert.equal(JSON.parse(decisionEvents[0].body).deliveryHash, f.store.require('goals', s.goal.id).completedDeliveryHash);
+  const [required, ...duplicates] = f.store.db.prepare("SELECT type,goal_id,body FROM events WHERE goal_id=? AND type='goal.delivery_approval.required'").all(s.goal.id);
+  assert.equal(duplicates.length, 0);
+  assert.equal(decision.key, reminderFor(f.company, required, () => true).key);
+  await subscription.tick(); await subscription.tick(); await subscription.close();
+  assert.deepEqual(subscription.messages.map(({ type, category }) => [type, category]),
+    [['goal.succeeded', 'delivery'], ['goal.delivery_approval.required', 'decision']]);
+  assert.equal(subscription.messages[1].deliveryHash, f.store.require('goals', s.goal.id).completedDeliveryHash);
   assert.equal(await git(f.source, 'rev-parse', 'HEAD'), base);
   const rejected = await success(await preview());
   assert.equal(rejected.selection.reviewId, null);

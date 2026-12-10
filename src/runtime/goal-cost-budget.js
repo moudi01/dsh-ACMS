@@ -134,7 +134,7 @@ export function interruptUnlaunchedTaskCost(engine, attempt, authorization, erro
 }
 
 export function settleUndispatchedCost(store, authorization) {
-  markGoalCostCleanup(store, authorization.id);
+  markGoalCostCleanup(store, authorization.id, { undispatched: true });
   settleGoalCost(store, authorization.id, { final: true, receiptId: 'host-no-dispatch', attemptId: authorization.id,
     authorizationId: authorization.authorizationId, currency: authorization.currency, amountMicros: '0' }, 'host-no-dispatch');
 }

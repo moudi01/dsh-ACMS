@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { captureGoalEvents } from './event-bridge-fixture.js';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { readFile, realpath, writeFile, unlink } from 'node:fs/promises';
@@ -108,6 +109,7 @@ test('Github owner flow recovers one issue, comment and accepted PR and reconcil
     assert.match(pr.body, /^Maintainer notes/);
     assert.match(pr.body, /Final review passed/);
     const count = disk.list('tasks').length;
+    const subscription = captureGoalEvents(runtime.company, disk.require('goals', goalId), ['failure']);
     remote.ci = 'FAILURE'; remote.review = 'CHANGES_REQUESTED';
     const failed = await act('refresh', { goalId });
     assert.deepEqual(failed.pull.status.failures, ['fixture-check']);
@@ -131,6 +133,11 @@ test('Github owner flow recovers one issue, comment and accepted PR and reconcil
       .filter(e => e.type === 'goal.github.check_failed').map(e => e.data.episode);
     assert.equal(episodes.length, 2);
     assert.equal(new Set(episodes).size, 2);
+    await subscription.tick(); await subscription.tick(); await subscription.tick(); await subscription.close();
+    assert.deepEqual(subscription.messages.map(message => [message.type, message.pullNumber, message.head]),
+      episodes.map(() => ['goal.github.check_failed', pr.number, head]));
+    assert.equal(new Set(subscription.messages.map(message => message.eventId)).size, 2);
+    assert.ok(!JSON.stringify(subscription.messages).includes('fixture-check'));
     remote.runId++; remote.ci = 'SUCCESS'; remote.review = 'APPROVED'; remote.state = 'MERGED';
     assert.equal((await act('refresh', { goalId })).pull.status.state, 'MERGED');
     remote.state = 'OPEN'; remote.updatedAt = '2026-11-01T00:00:00Z';

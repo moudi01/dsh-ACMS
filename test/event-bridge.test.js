@@ -90,6 +90,13 @@ test('local receiver retries one durable event ID after restart and checks chang
   await pump.tick(); assert.equal(received.at(-1).payload.category, 'decision');
   emit('goal.github.check_failed', { number: 7, head: 'b'.repeat(40), episode: 'fixed-episode' });
   await pump.tick(); assert.equal(received.at(-1).payload.category, 'failure'); assert.equal(received.at(-1).payload.pullNumber, 7);
+  emit('attempt.recovery', { taskId: 'recovering-task', fact: { status: 'stopped', reason: 'PRIVATE_CLEAN_STOP' } });
+  emit('attempt.recovery', { taskId: 'recovering-task', fact: { status: 'unknown', reason: 'PRIVATE_RECOVERY' } });
+  emit('integration.reconciling', { integrationId: 'integration-to-check', actualHead: 'PRIVATE_REF' });
+  await pump.tick(); await pump.tick(); await pump.tick();
+  assert.deepEqual(received.slice(-2).map(({ payload }) => [payload.type, payload.taskId ?? payload.integrationId]),
+    [['attempt.recovery', 'recovering-task'], ['integration.reconciling', 'integration-to-check']]);
+  assert.ok(!JSON.stringify(received).includes('PRIVATE_'));
   const prior = received.length;
   status = 503;
   emit('attempt.failed', { retry: false, message: 'PRIVATE_ERROR' }); await pump.tick();
@@ -132,6 +139,7 @@ for (const uncertain of [false, true]) test('cancelled work emits only the confi
   await until(() => f.adapter.calls.length === 1);
   f.command('goal.cancel', { id: f.goal.id, expectedRevision: f.store.require('goals', f.goal.id).revision, reason: 'PRIVATE_CANCEL_REASON' });
   await until(() => !f.engine.live.size && f.store.require('tasks', work.id).status === (uncertain ? 'reconciling' : 'cancelled'));
+  if (uncertain) await f.engine.recover(work.id);
   for (let i = 0; i < 3; i++) await deliveries.tick();
   assert.deepEqual(messages.map(m => m.type), uncertain ? ['goal.cancelled', 'attempt.cleanup.failed'] : ['goal.cancelled']);
   if (uncertain) assert.equal(messages[1].taskId, work.id);

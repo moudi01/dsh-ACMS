@@ -234,7 +234,8 @@ export class Engine {
           const stopIntent = recoverStopIntent(task);
           this.store.put('tasks', { ...task, status: fact.status === 'stopped' ? (stopIntent ?? 'ready') : 'reconciling', stopRequested: fact.status === 'stopped' ? null : stopIntent });
         }
-        this.store.event('attempt.recovery', previous.id, { taskId: task.id, fact }, SYSTEM);
+        this.store.event('attempt.recovery', previous.id, { taskId: task.id, fact,
+          enteredReconciliation: fact.status !== 'stopped' && latest.status !== 'reconciling' }, SYSTEM);
       });
     }
     this.store.transaction(() => {
@@ -904,7 +905,8 @@ export class Engine {
               if (task.activeAttemptId === saved.id && task.generation === saved.taskGeneration) {
                 this.store.put('tasks', { ...task, status: 'reconciling' });
               }
-              this.store.event('attempt.recovery', saved.id, { taskId: saved.taskId, fact }, SYSTEM);
+              this.store.event('attempt.recovery', saved.id, { taskId: saved.taskId, fact,
+                enteredReconciliation: saved.status !== 'reconciling' }, SYSTEM);
             }
             return;
           }

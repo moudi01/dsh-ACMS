@@ -38,8 +38,11 @@ function category(type, body) {
     ['plan.approval.required', 'goal.delivery_approval.required'].includes(type)) return 'decision';
   if (type === 'goal.succeeded') return 'delivery';
   if (type === 'goal.cancelled') return 'cancelled';
-  if ((type === 'attempt.failed' && body.retry === false && !body.interrupted) || (type === 'goal.status.changed' && body.status === 'failed') ||
-    ['attempt.cleanup.failed', 'goal.github.check_failed', 'goal.cost_budget.breached', 'integration.failed', 'goal.candidate_merge.failed'].includes(type)) return 'failure';
+  if ((type === 'attempt.failed' && body.retry === false && !body.interrupted) ||
+    (type === 'attempt.recovery' && body.fact?.status === 'unknown' && body.enteredReconciliation !== false) ||
+    (type === 'integration.reconciling' && body.enteredReconciliation !== false) ||
+    (type === 'goal.status.changed' && body.status === 'failed') ||
+    ['attempt.cleanup.failed', 'integration.failed', 'goal.github.check_failed', 'goal.cost_budget.breached'].includes(type)) return 'failure';
   return null;
 }
 
@@ -51,11 +54,15 @@ function nextDelivery(store, sub, cursor) {
     if (kind && sub.categories.includes(kind)) {
       const event = { eventId: sub.goalId + ':' + row.seq, sequence: row.seq, goalId: sub.goalId, projectId: sub.projectId,
         category: kind, type: row.type, at: row.at, entityId: row.entity_id };
+      if (kind === 'decision' && data.interactionId) event.interactionId = data.interactionId;
+      if (row.type.startsWith('plan.approval.')) event.planId = data.planId;
+      if (row.type.startsWith('goal.cost_budget.')) event.attemptId = data.attemptId;
       if (kind === 'delivery' || row.type === 'goal.delivery_approval.required') {
         event.contractVersion = data.contractVersion ?? null;
         event.deliveryHash = data.deliveryHash ?? null;
       }
-      if (row.type === 'attempt.cleanup.failed') event.taskId = data.taskId;
+      if (['attempt.failed', 'attempt.cleanup.failed', 'attempt.recovery'].includes(row.type)) event.taskId = data.taskId;
+      if (row.type.startsWith('integration.')) event.integrationId = data.integrationId;
       if (row.type === 'goal.github.check_failed') {
         event.pullNumber = data.number;
         event.head = data.head;

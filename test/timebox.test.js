@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { captureGoalEvents } from './event-bridge-fixture.js';
 import assert from 'node:assert/strict';
 import { fixture, until } from './helpers.js';
 import { defaultSimulation } from '../src/adapters/simulated.js';
@@ -84,6 +85,7 @@ test('missing manager creates one answerable owner gate, then releases after the
   f.command('agent.save', { id: 'manager', status: 'retired' });
   f.command('policy.update', { patch: { goalTimeBoxMs: 60000 } });
   const task = f.task({ title: 'Time box without manager' });
+  const subscription = captureGoalEvents(f.company, f.goal, ['decision']);
   f.store.transaction(() => f.store.put('goals', { ...f.store.require('goals', f.goal.id), runtimeMs: 120000 }));
   await f.start();
   const gate = await until(() => timeboxTasks(f).find(item => item.status === 'blocked'), 15000);
@@ -92,6 +94,8 @@ test('missing manager creates one answerable owner gate, then releases after the
   assert.equal(timeboxTasks(f).length, 1);
   assert.equal(f.store.list('attempts').some(attempt => attempt.taskId === task.id), false);
   f.command('agent.save', { id: 'manager', status: 'available' });
+  await subscription.tick(); await subscription.close();
+  assert.deepEqual(subscription.messages.map(message => [message.type, message.interactionId]), [['goal.timebox.warning', interaction.id]]);
   f.command('interaction.answer', { id: interaction.id, answer: '由负责人决定收尾范围' });
   await until(() => f.store.require('goals', f.goal.id).timeBox?.releasedAt, 15000);
   await until(() => f.store.require('tasks', task.id).status === 'succeeded', 20000);
