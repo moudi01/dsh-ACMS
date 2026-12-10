@@ -1,0 +1,125 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID, createHash } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { openInstallation } from '../src/standalone/config.js';
+import { factFor } from '../src/standalone/protocol.js';
+import { until } from './helpers.js';
+
+const cli = fileURLToPath(new URL('../scripts/acms-standalone.mjs', import.meta.url));
+const fixtureNode = fileURLToPath(new URL('./standalone-node-process.mjs', import.meta.url));
+
+test('standalone host and local node verify work, cancel safely, and recover across node and host loss', { timeout: 120000 }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'acms-standalone-'));
+  const projectRoot = path.join(root, 'project'), configFile = path.join(root, 'settings.json');
+  const dataDir = path.join(root, 'data'), inputFile = 'evidence.bin', bytes = Buffer.from([0,255,22,34,0]);
+  await fs.mkdir(projectRoot);
+  await fs.writeFile(path.join(projectRoot, inputFile), bytes);
+  await fs.writeFile(configFile, JSON.stringify({ dataDir, projectRoot, inputFile }));
+  const processes = new Set();
+  let context;
+  t.after(async () => {
+    await Promise.all([...processes].map(async p => { p.child.kill('SIGKILL'); await p.done; }));
+    context?.store.close();
+    const canonical = await fs.realpath(root), temp = await fs.realpath(os.tmpdir());
+    assert.equal(path.dirname(canonical), temp); assert.ok(path.basename(root).startsWith('acms-standalone-'));
+    await fs.rm(canonical, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  function launch(mode, gate = false) {
+    const args = gate ? [fixtureNode, configFile] : [cli, mode, '--config', configFile];
+    const child = spawn(process.execPath, args, { stdio: ['ignore','pipe','pipe', ...(gate ? ['ipc'] : [])], windowsHide: true });
+    const p = { child, out: '', err: '', claims: [] };
+    p.done = new Promise((resolve, reject) => {
+      child.once('error', reject); child.once('close', code => { processes.delete(p); resolve(code); });
+    });
+    child.stdout.on('data', chunk => { p.out += chunk; }); child.stderr.on('data', chunk => { p.err += chunk; });
+    child.on('message', msg => p.claims.push(msg));
+    processes.add(p); return p;
+  }
+  async function once(mode) {
+    const p = launch(mode); assert.equal(await p.done, 0, p.err);
+    return p.out.trim() ? JSON.parse(p.out) : null;
+  }
+  const installation = await once('init');
+  assert.deepEqual(await once('init'), installation);
+  const token = (await fs.readFile(installation.credentialFile, 'utf8')).trim();
+  context = openInstallation(configFile);
+  const { store } = context;
+  const wait = (check, detail) => until(check, 18000, () => ({ detail, attempts: store.list('attempts').map(a => [a.kind,a.status,a.feedback,a.summary]),
+    tasks: store.list('tasks').map(task => [task.kind,task.status,task.blocker]), processes: [...processes].map(p => [p.out,p.err]) }));
+  const ready = async (mode, gate = false) => {
+    const p = launch(mode, gate); await wait(() => { if (p.child.exitCode != null) throw new Error(p.err); return p.out.includes('"ready"'); }, mode); return p;
+  };
+  const kill = async p => { p.child.kill('SIGKILL'); await p.done; };
+  let host = await ready('host'), node = await ready('node');
+  const second = launch('node'); assert.notEqual(await second.done, 0); assert.match(second.err, /already holds/);
+  const otherHost = launch('host'); assert.notEqual(await otherHost.done, 0);
+  const api = async (endpoint, body) => {
+    const { baseUrl } = JSON.parse(await fs.readFile(installation.discoveryFile, 'utf8'));
+    const response = await fetch(baseUrl + endpoint, { method: body ? 'POST' : 'GET',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    const parsed = await response.json(); assert.equal(response.ok, true, JSON.stringify(parsed)); return parsed.value;
+  };
+  const submit = async () => (await api('/bridge/events', { eventId: randomUUID(), ruleId: installation.ruleId, type: 'workspace.file-sha256',
+    title: 'Hash the registered input', description: 'Verify its isolated bytes' })).goalId;
+  const goal = id => store.require('goals', id);
+  const work = id => store.tasksForGoal(id).find(task => task.kind === 'work');
+  const jobsFor = id => store.list('standaloneJobs').filter(job => job.contract.goalId === id && job.contract.execution.kind === 'work');
+  const first = await submit();
+  await wait(() => goal(first).status === 'succeeded', 'normal');
+  const [initial] = jobsFor(first);
+  const hash = createHash('sha256').update(bytes).digest('hex');
+  assert.equal(initial.receipt.sha256, hash); assert.match(work(first).summary, new RegExp(hash));
+  const [artifact] = store.list('artifacts'); assert.deepEqual(await fs.readFile(artifact.blob), bytes);
+  assert.ok(path.relative(dataDir, work(first).workspace.path).startsWith('workspaces' + path.sep));
+  const attempt = store.require('attempts', initial.id);
+  assert.equal(factFor(context, { ...attempt, contextKey: 'wrong' }).status, 'unknown');
+  assert.equal(factFor(context, { ...attempt, nodeJobKey: 'wrong' }).status, 'unknown');
+  await fs.unlink(path.join(projectRoot, inputFile));
+  const missing = await submit();
+  await wait(() => work(missing)?.status === 'blocked', 'missing input requires an operator');
+  const question = store.list('interactions').find(i => i.taskId === work(missing).id && i.status === 'pending');
+  const repaired = Buffer.from('restored isolated bytes');
+  await fs.writeFile(path.join(work(missing).workspace.path, inputFile), repaired);
+  await api('/interactions/' + question.id + '/answer', { requestId: randomUUID(), expectedRevision: question.revision, answer: 'Restored the pinned input' });
+  await wait(() => goal(missing).status === 'succeeded', 'operator reply resumes the same workspace');
+  assert.equal(jobsFor(missing).at(-1).receipt.sha256, createHash('sha256').update(repaired).digest('hex'));
+  await assert.rejects(fs.access(path.join(projectRoot, inputFile)), { code: 'ENOENT' });
+  await fs.writeFile(path.join(projectRoot, inputFile), bytes);
+  await once('stop-node'); assert.equal(await node.done, 0);
+  node = await ready('node', true);
+  const cancel = async id => api('/goals/' + id + '/cancel', { requestId: randomUUID(), expectedRevision: goal(id).revision, reason: 'Stop this verification' });
+  const secondGoal = await submit();
+  await wait(() => node.claims.length === 1, 'claim before cancel');
+  await cancel(secondGoal); node.child.send('release');
+  await wait(() => work(secondGoal).status === 'cancelled' && !store.require('attempts', jobsFor(secondGoal)[0].id).cleanupPending, 'cancelled');
+  assert.equal(jobsFor(secondGoal).length, 1); assert.equal(jobsFor(secondGoal)[0].receipt.status, 'stopped');
+  const interrupted = await submit();
+  await wait(() => node.claims.length === 2, 'claim before disconnect');
+  const [claimed] = jobsFor(interrupted);
+  await kill(node);
+  await wait(() => work(interrupted).status === 'reconciling', 'disconnect holds occupied slot');
+  assert.equal(store.require('attempts', claimed.id).cleanupPending, true);
+  await kill(host); host = await ready('host');
+  assert.equal(jobsFor(interrupted).length, 1); assert.equal(store.require('attempts', claimed.id).cleanupPending, true);
+  await cancel(interrupted);
+  node = await ready('node', true);
+  await wait(() => work(interrupted).status === 'cancelled', 'reconnected node proves cleanup');
+  assert.equal(jobsFor(interrupted).length, 1); assert.equal(store.require('standaloneJobs', claimed.id).receipt.runKey, claimed.key);
+  assert.equal(store.require('attempts', claimed.id).cleanupPending, false);
+  const completedWhileOffline = await submit();
+  await wait(() => node.claims.length === 1, 'claim before host loss');
+  await kill(host); node.child.send('release');
+  await wait(() => jobsFor(completedWhileOffline)[0].status === 'completed', 'node committed exact result without the host');
+  host = await ready('host');
+  await wait(() => goal(completedWhileOffline).status === 'succeeded', 'host recovered the matching terminal result');
+  assert.equal(jobsFor(completedWhileOffline).length, 1);
+  assert.deepEqual(await fs.readFile(path.join(projectRoot, inputFile)), bytes);
+  await once('stop-node'); assert.equal(await node.done, 0);
+  await once('stop-host'); assert.equal(await host.done, 0);
+  await assert.rejects(fs.access(installation.discoveryFile), { code: 'ENOENT' });
+});
