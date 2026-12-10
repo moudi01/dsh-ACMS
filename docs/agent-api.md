@@ -136,6 +136,12 @@
 
 ### 4.4 目标监控检查点
 
+外部监控可用单次命令 `node scripts/acms-agent.mjs monitor --goal <goalId> --state <monitor.sqlite>`。凭据沿用 `ACMS_AGENT_TOKEN` 或现有 `--token-file`。首次输出目标基线，后续只在完成、失败、阻塞、合同或审批变化、清理异常、费用待核对或 GitHub 检查失败等情况输出 JSON。稳定期间标准输出为空。脚本只读取已授权目标，不启动任务或调用模型。
+
+使用独立本机 SQLite 文件保存完整检查点、观察时间和最近的重要报告。更换监控进程或恢复宿主后，使用同一文件和目标 ID 重新运行。`observed.cursor` 是最近观察位置，`eventCursor` 是已读事件位置。缺少事件授权时依据当前快照识别变化，重新取得授权后会从已读位置补查重要事件。游标超前时重新读取完整基线。费用核对只保留相关任务与尝试 ID，GitHub 异常只保留 PR 号、交付版本和 HEAD。旧失败记录滚出显示窗口时不会产生新的失败通知。
+
+加 `--show-state` 可重新鉴权并取本次 `live-checkpoint`。其中 `observed.checkedAt` 为实际读取时间，`lastReport` 标为 `saved-report` 并附原报告时间与版本。原始任务、阻塞、审查和事件可用本次获准的 `links` 查阅。
+
 `GET /checkpoint` 在一次 SQLite 读取内核对当前凭据权限、目标状态及事件游标。明确授权一个目标的凭据可省略 `goalId`。该入口无需创建任务、调用模型或更新凭据使用时间。
 
 - 响应的 `value` 包含 `schema: "acms-monitor-checkpoint/1"`、`goalId`、`version`、`unchanged` 和 `observed`。第一次查询得到 `snapshot` 和详读链接。后续可传原样的 64 位十六进制 `ifVersion`。状态一致时响应为 `unchanged: true`，只返回观察值和版本，监控可复用已保存的状态。
@@ -189,7 +195,7 @@ node scripts/acms-agent.mjs pause --task task_... --reason "暂时停止" --toke
 node scripts/acms-agent.mjs resume --task task_... --token-file <tokenfile>
 ```
 
-写命令默认自动生成幂等键；重试时用 `--request-id` 复用同一个键。CLI 只读写 token 文件与 HTTP，不直接打开数据库。
+写命令默认自动生成幂等键，重试时用 `--request-id` 复用同一个键。CLI 通过 HTTP 访问 ACMS。单次监控另外读写 `--state` 指定的独立交接数据库。
 
 ### 8.2 完整示例流程
 

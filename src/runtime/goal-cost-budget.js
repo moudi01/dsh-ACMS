@@ -139,6 +139,14 @@ export function settleUndispatchedCost(store, authorization) {
     authorizationId: authorization.authorizationId, currency: authorization.currency, amountMicros: '0' }, 'host-no-dispatch');
 }
 
+export function settleTaskCleanup(store, attempt, authorization, fact) {
+  if (authorization?.kind === 'best-effort' && fact?.status === 'stopped' && fact.cleanupConfirmed === true &&
+      fact.undispatchedRunKey && fact.undispatchedRunKey === attempt.execution?.runKey &&
+      attempt.execution.attemptId === authorization.id && attempt.execution.provider === authorization.route?.provider) {
+    settleUndispatchedCost(store, authorization);
+  } else markGoalCostCleanup(store, attempt.id);
+}
+
 export function releaseTaskCostWaits(engine) {
   const { store } = engine;
   const budgets = new Map(store.list('goalCostBudgets').map(row => [row.id, row]));

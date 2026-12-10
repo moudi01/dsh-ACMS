@@ -26,12 +26,12 @@ const readLog = async file => (await readFile(file, 'utf8')).trim().split('\n').
 
 for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-contract', 'capability-change', 'legacy-receipt',
   'changed-material', 'late-material', 'summary-view', 'active-completed', 'active-empty', 'active-after-resume',
-  'history-cycle', 'compaction-only', 'active-unfinished', 'foreign-cycle']) {
+  'history-cycle', 'compaction-only', 'active-unfinished', 'foreign-cycle', 'budget-delta', 'budget-full']) {
   test(`worker resumes after an owner material gate and host restart: ${behavior}`, { skip: process.platform !== 'win32' }, async t => {
     const f = await fixture(t), log = path.join(f.root, 'actual-requests.jsonl');
     const runner = behavior === 'runner';
     const model = { id: 'paired:continuation-fixture', name: 'Fixed protocol peer', model: 'fixture-model',
-      persistent: !runner, command: process.execPath, args: [peer, runner ? 'runner' : 'app-server', log, behavior],
+      persistent: !runner, command: process.execPath, args: [peer, runner ? 'runner' : 'app-server', log, behavior === 'budget-full' ? 'no-history' : behavior],
       reasoningEffort: 'high', ...(!runner ? { runtime: 'codex-app-server' } : {}) };
     f.store.transaction(() => f.store.put('externalModels', model));
     const task = f.task({ description: ('固定的长合同：保存原始依据、经核实的版本和对应验收记录。\n').repeat(60), acceptance });
@@ -60,6 +60,7 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
     await f.engine.tick();
     assert.equal((await readLog(log)).filter(r => r.text).length, 1);
     await f.engine.stop();
+    if (behavior.startsWith('budget-')) f.command('policy.update', { patch: { contextBudgetsByProvider: [{ provider: model.id, limitKiB: 4 }] } });
     let changeNotice;
     if (behavior === 'late-material' || behavior.startsWith('active-')) {
       const sibling = f.task({ agentId: task.agentId });
@@ -106,6 +107,16 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
         assert.match(hold.question, /fixture-thread-a/);
         return;
       }
+      if (behavior === 'budget-full') {
+        await until(() => store.require('tasks', task.id).blocker?.kind === 'context-budget' && !engine.live.size, 45000, diagnostics);
+        const held = store.list('attempts').filter(a => a.execution).at(-1);
+        assert.equal(held.promptContext.limitBytes, 4096);
+        assert.ok(held.promptContext.preparedBytes > held.promptContext.limitBytes);
+        assert.equal(held.promptContext.submittedBytes, undefined);
+        assert.equal(store.require('conversationMessages', latestOwnerMessage.id).status, 'queued');
+        assert.equal((await readLog(log)).filter(row => row.method === 'turn/start').length, 1);
+        return;
+      }
       await until(() => store.require('tasks', task.id).status === 'succeeded' && !engine.live.size, 45000, diagnostics);
       const logRows = await readLog(log), sent = logRows.filter(r => r.text);
       assert.equal(sent.length, 2);
@@ -142,7 +153,13 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
           assert.equal(attempts[0].taskPrompt.utf8Bytes, bytes[0]);
           assert.equal(attempts[0].taskPrompt.sha256, digest(one.text));
         }
-        const retained = behavior === 'retained' || behavior === 'foreign-cycle';
+        const retained = ['retained', 'foreign-cycle', 'budget-delta'].includes(behavior);
+        if (behavior === 'budget-delta') {
+          assert.ok(attempts[1].promptContext.preparedBytes > 4096);
+          assert.equal(attempts[1].promptContext.submittedBytes, bytes[1]);
+          assert.ok(bytes[1] <= 4096);
+          assert.equal(attempts[1].taskPrompt.threadMode, 'resumed');
+        }
         assert.equal(attempts[1].taskPrompt.mode, retained ? 'delta' : 'full');
         const openings = ['thread/start', behavior === 'edited-contract' ? 'thread/start' : 'thread/resume'];
         if (behavior === 'missing') openings.push('thread/start');

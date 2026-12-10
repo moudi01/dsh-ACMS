@@ -12,6 +12,7 @@ import { canExtendGoalRuntime, goalRuntimeLimit, goalRuntimeSpent, MAX_GOAL_RUNT
 import { createGoalCostBudget, extendGoalCostBudget, goalCostBudgetView, reconcileOwnerCost } from './goal-cost-budget.js';
 import { installPendingCostPlans } from './plan-cost-budget.js';
 import { deferOptionalCostScope, withdrawOptionalDeferral } from './cost-optional.js';
+import { contextKiB, contextRetention, providerContextBudgets } from './context-budget.js';
 import { normalizePreferenceOrder, normalizeRequirements, sanitizePreferences } from './model-selection.js';
 import { assertGoalOpen, controlGoal, discardDeferredResult, goalControlView, goalStopped } from './goal-control.js';
 import { normalizePreparation } from './project-preparation.js';
@@ -52,7 +53,7 @@ export class Company {
     const policy = this.store.require('policy', 'company');
     // Old installations predate the time-box fields; normalize on read so the
     // settings form and submissions always see a complete 0-defaulted policy.
-    return { ...policy, goalTimeBoxMs: policy.goalTimeBoxMs ?? 0, timeBoxReserveMs: policy.timeBoxReserveMs ?? 0 };
+    return { ...policy, contextBudgetKiB: policy.contextBudgetKiB ?? 0, contextBudgetsByProvider: policy.contextBudgetsByProvider ?? [], goalTimeBoxMs: policy.goalTimeBoxMs ?? 0, timeBoxReserveMs: policy.timeBoxReserveMs ?? 0 };
   }
   runActions(actor, batch) { return runActionBatch(this, actor, batch); }
   effectiveGrants(actor) {
@@ -152,11 +153,13 @@ export class Company {
   owner(actor) { assert(actor.kind === 'owner' || actor.kind === 'system', 'OWNER_REQUIRED', 'Only the owner may change this boundary'); }
   updatePolicy(args, actor) {
     this.owner(actor); const p = this.policy();
-    const allowed = ['maxConcurrent', 'controlSlots', 'maxTasksPerGoal', 'maxTemporaryAgents', 'maxAttempts', 'maxReworks', 'turnTimeoutMs', 'maxGoalRuntimeMs', 'goalTimeBoxMs', 'timeBoxReserveMs', 'maxArtifactBytes', 'allowedProviders', 'allowedModels', 'allowedProjectRoots'];
+    const allowed = ['maxConcurrent', 'controlSlots', 'maxTasksPerGoal', 'maxTemporaryAgents', 'maxAttempts', 'maxReworks', 'turnTimeoutMs', 'maxGoalRuntimeMs', 'goalTimeBoxMs', 'timeBoxReserveMs', 'maxArtifactBytes', 'contextBudgetKiB', 'contextBudgetsByProvider', 'allowedProviders', 'allowedModels', 'allowedProjectRoots'];
     const patch = {}; for (const k of Object.keys(args.patch ?? {})) { assert(allowed.includes(k), 'INVALID_INPUT', `Unknown policy field ${k}`); patch[k] = args.patch[k]; }
     const next = { ...p, ...patch };
     integer(next.maxConcurrent, 'maxConcurrent', 1, 32); integer(next.controlSlots, 'controlSlots', 0, next.maxConcurrent);
     for (const k of ['maxTasksPerGoal', 'maxTemporaryAgents', 'maxAttempts', 'maxReworks']) integer(next[k], k, 1, 1000);
+    contextKiB(next.contextBudgetKiB);
+    if (Object.hasOwn(args.patch ?? {}, 'contextBudgetsByProvider')) next.contextBudgetsByProvider = providerContextBudgets(next.contextBudgetsByProvider);
     for (const k of ['turnTimeoutMs', 'maxGoalRuntimeMs', 'maxArtifactBytes']) integer(next[k], k, 1000, 2147483647);
     for (const k of ['goalTimeBoxMs', 'timeBoxReserveMs']) integer(next[k] ?? 0, k, 0, 2147483647);
     for (const k of ['allowedProviders', 'allowedModels', 'allowedProjectRoots']) assert(Array.isArray(next[k]) && next[k].every(x => typeof x === 'string' && x.length > 0), 'INVALID_INPUT', `${k} must be strings`);
@@ -351,6 +354,8 @@ export class Company {
     assert(goalTaskCount(this.store.list('tasks'), goal.id) < p.maxTasksPerGoal, 'TASK_LIMIT', 'Goal task limit reached');
     assert(['work', 'plan', 'repair', 'review', 'coordination'].includes(kind), 'INVALID_INPUT', 'Invalid task kind');
     assert(actor.kind === 'system' || kind === 'work', 'SYSTEM_TASK', 'Internal task kinds are created by the engine');
+    if (args.contextBudgetKiB !== undefined) { this.owner(actor); contextKiB(args.contextBudgetKiB); }
+    if (args.contextRetention !== undefined) { this.owner(actor); contextRetention(args.contextRetention); }
     if (args.costRouting !== undefined) {
       assert(actor.kind === 'owner', 'OWNER_REQUIRED', '只有所有者可启用或关闭任务的费率比较。');
       assert(kind === 'work' && typeof args.costRouting === 'boolean', 'INVALID_INPUT', '费率比较仅适用于普通执行任务。');
@@ -377,6 +382,8 @@ export class Company {
       generation: 1, attempts: 0, reworks: 0, priority: args.priority ?? 50,
       longLived: args.longLived ?? false, requiresArtifacts: ['work', 'repair'].includes(kind),
       ...(args.costRouting === undefined ? {} : { costRouting: args.costRouting }),
+      ...(args.contextBudgetKiB ? { contextBudgetKiB: args.contextBudgetKiB } : {}),
+      ...(args.contextRetention === 'references' ? { contextRetention: args.contextRetention } : {}),
       requirements: kind === 'review' ? { ...normalizeRequirements(args.requirements), isolation: 'independent-review' } : normalizeRequirements(args.requirements),
       origin: args.origin ?? null, coordinationOf: args.coordinationOf ?? null, coordinationKey: args.coordinationKey ?? null, reviewTaskId: args.reviewTaskId ?? null, reviewRound: args.reviewRound ?? null, feedbackHash: args.feedbackHash ?? null,
       artifactIds: [], stopRequested: null, checksSnapshot: kind === 'work' ? clone(this.store.require('projects', goal.projectId).checks) : [],
@@ -580,8 +587,10 @@ export class Company {
     if (isApprovalPlanner(goal, task)) assert(!goal.planApproval.approvedPlanId && task.blocker?.kind !== 'plan-approval',
       'PLAN_APPROVAL_REQUIRED', '审批记录关联的规划任务不能直接改派或编辑。请在计划审批中退回修改。');
     if (TERMINAL.has(task.status)) this.owner(actor);
-    const patch = args.patch ?? {}; const allowed = ['title', 'description', 'acceptance', 'priority', 'agentId', 'longLived', 'requirements', 'costRouting'];
+    const patch = args.patch ?? {}; const allowed = ['title', 'description', 'acceptance', 'priority', 'agentId', 'longLived', 'requirements', 'costRouting', 'contextBudgetKiB', 'contextRetention'];
     assert(Object.keys(patch).every(k => allowed.includes(k)), 'INVALID_INPUT', 'Task state cannot be set directly');
+    if (Object.hasOwn(patch, 'contextBudgetKiB')) { this.owner(actor); contextKiB(patch.contextBudgetKiB); }
+    if (Object.hasOwn(patch, 'contextRetention')) { this.owner(actor); contextRetention(patch.contextRetention); }
     if (Object.hasOwn(patch, 'costRouting')) {
       assert(actor.kind === 'owner', 'OWNER_REQUIRED', '只有所有者可启用或关闭任务的费率比较。');
       assert(task.kind === 'work' && typeof patch.costRouting === 'boolean', 'INVALID_INPUT', '费率比较仅适用于普通执行任务。');

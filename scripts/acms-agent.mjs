@@ -11,6 +11,7 @@ const USAGE = [
   "  discover                                  Read the versioned discovery document",
   "  status --goal <goalId>                    Goal, tasks, attempts, artifacts and blockers",
   "  checkpoint --goal <goalId> [--if-version <version>]  Compact goal state and event cursor",
+  "  monitor --goal <goalId> --state <file> [--show-state]  Resume a SQLite handoff; show significant changes or the live checkpoint",
   "  goals                                     Goals inside the credential scope",
   "  projects                                  Projects inside the credential scope",
   "  tasks --goal <goalId> [--status <status>]  Tasks of one goal",
@@ -110,6 +111,12 @@ async function main() {
   if (command === "discover") return execute("GET", "/discover");
   if (command === "status") return execute("GET", "/status", { query: { goalId: goalIdOf(options) } });
   if (command === "checkpoint") return execute("GET", "/checkpoint", { query: { goalId: goalIdOf(options), ifVersion: options["if-version"] } });
+  if (command === "monitor") {
+    const { monitorGoal } = await import('./monitor-goal.mjs');
+    const report = await monitorGoal(goalIdOf(options), options.state, (pathname, query) => request(base, token, 'GET', pathname, { query }), options['show-state'] === true);
+    if (report) print(report);
+    return;
+  }
   if (command === "goals") return execute("GET", "/goals");
   if (command === "projects") return execute("GET", "/projects");
   if (command === "tasks") return execute("GET", "/tasks", { query: { goalId: goalIdOf(options), status: options.status } });

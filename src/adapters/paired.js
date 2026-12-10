@@ -228,11 +228,17 @@ ${JSON.stringify({ protocol: PROTOCOL, inviteId: id, token, name: '你的 agent 
         }),
         selectTaskText: taskPrompt && (handshake => {
           const { entryVersion, routeVersion, policyFingerprint, preferencesRevision, chosen } = taskPrompt;
-          selected = selectTaskPrompt(input.prompt, taskPrompt.candidate, prior, input.execution,
-            { model, cwd: input.cwd, entryVersion, routeVersion, policyFingerprint, preferencesRevision, chosen }, handshake);
+          try {
+            selected = selectTaskPrompt(input.prompt, taskPrompt.candidate, prior, input.execution,
+              { model, cwd: input.cwd, entryVersion, routeVersion, policyFingerprint, preferencesRevision, chosen }, handshake);
+          } catch (error) { dispatchError = error; throw error; }
           return selected.text;
         }),
-        onAccepted: ({ turnId }) => input.onAccepted?.(selected?.accepted(turnId)),
+        onAccepted: ({ threadId, turnId }) => input.onAccepted?.(selected?.accepted(turnId) ?? {
+          mode: 'full', utf8Bytes: Buffer.byteLength(input.prompt),
+          threadMode: store.summary.threadId === threadId && typeof store.summary.resumed === 'boolean'
+            ? (store.summary.resumed ? 'resumed' : 'new') : 'unknown',
+        }),
         beforeTurn: route => {
           const usageRate = captureCodexUsageRate(this.dataDir, input.execution, route);
           if (usageRate) receipt.update({ usageRate });
