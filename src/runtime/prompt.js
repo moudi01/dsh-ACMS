@@ -146,7 +146,7 @@ export function prepareTaskPrompt(company, task, attempt, options = {}) {
   const policy = company.policy(), project = company.store.require('projects', task.projectId);
   return { ...prepared, continuation: { contextBudget: prepared.receipt, fingerprint: digest([instructions, fixed, materialRules, task.projectId, task.generation,
     task.requirements, agent.revision, policy.allowedProjectRoots, policy.maxArtifactBytes, project.repoRoot,
-    project.mode, project.preparation, project.checks, evidence.notesSha256, additional?.sha256 ?? null]), ownerConversation,
+    project.mode, project.preparation, project.checks, evidence.notesSha256, ...(additional ? [additional.sha256] : [])]), ownerConversation,
     state: { attemptId, taskId: task.id, goalId: goal.id, goalContractVersion: contract.goal.contractVersion,
       previousFeedback, userAnswer, changeNotifications, evidence } } };
 }

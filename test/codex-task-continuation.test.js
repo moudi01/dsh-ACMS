@@ -33,7 +33,7 @@ async function deliverInputDocuments({ task }) {
 for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-contract', 'capability-change', 'legacy-receipt',
   'changed-material', 'late-material', 'summary-view', 'active-completed', 'active-empty', 'active-after-resume',
   'history-cycle', 'compaction-only', 'active-unfinished', 'foreign-cycle', 'budget-delta', 'budget-full',
-  'references-retained', 'references-inline']) {
+  'references-retained', 'references-inline', 'pre-budget-receipt', 'unconfirmed-budget-receipt']) {
   test(`worker resumes after an owner material gate and host restart: ${behavior}`, { skip: process.platform !== 'win32' }, async t => {
     const references = behavior.startsWith('references-');
     const f = await fixture(t, references ? deliverInputDocuments : undefined);
@@ -104,6 +104,24 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
     if (behavior === 'legacy-receipt') f.store.transaction(() => {
       const first = f.store.list('attempts').find(a => a.execution);
       const { taskPrompt, ...legacy } = first; f.store.put('attempts', legacy);
+    });
+    if (behavior === 'pre-budget-receipt' || behavior === 'unconfirmed-budget-receipt') f.store.transaction(() => {
+      const saved = f.store.list('attempts').find(a => a.execution);
+      const { additionalMaterials, ...evidence } = saved.taskPrompt.evidence;
+      const { promptContext, ...legacy } = saved;
+      const taskPrompt = { ...saved.taskPrompt, evidence };
+      if (behavior === 'pre-budget-receipt') {
+        // Recreate the original contract fingerprint independently of today's renderer.
+        const [prefix, json] = first[0].text.split('\nCONTRACT:\n');
+        const instructions = prefix.slice(prefix.indexOf('\n') + 1);
+        const { attemptId, previousFeedback, userAnswer, changeNotifications, ownerConversation, collaboration, ...fixed } = JSON.parse(json);
+        const { revision, handoff, ...rules } = collaboration;
+        const policy = f.company.policy(), project = f.store.require('projects', task.projectId);
+        taskPrompt.fingerprint = digest([instructions, fixed, rules, task.projectId, task.generation,
+          task.requirements, f.store.require('agents', task.agentId).revision, policy.allowedProjectRoots, policy.maxArtifactBytes,
+          project.repoRoot, project.mode, project.preparation, project.checks, evidence.notesSha256]);
+      }
+      f.store.put('attempts', { ...legacy, ...(behavior === 'unconfirmed-budget-receipt' ? { promptContext } : {}), taskPrompt });
     });
     f.command('task.resume', { id: task.id });
 
@@ -183,7 +201,7 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
           assert.equal(attempts[0].taskPrompt.utf8Bytes, bytes[0]);
           assert.equal(attempts[0].taskPrompt.sha256, digest(one.text));
         }
-        const retained = ['retained', 'foreign-cycle', 'budget-delta', 'references-retained'].includes(behavior);
+        const retained = ['retained', 'foreign-cycle', 'budget-delta', 'references-retained', 'pre-budget-receipt'].includes(behavior);
         if (behavior === 'references-inline') {
           const contract = JSON.parse(two.text.split('CONTRACT:\n')[1]);
           assert.equal(contract.additionalMaterials, undefined);

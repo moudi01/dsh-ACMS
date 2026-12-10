@@ -14,6 +14,10 @@ export function priorTaskPrompt(store, dataDir, summary, execution, candidate) {
   if (record?.format !== FORMAT || attempt.taskId !== candidate.state.taskId || attempt.goalId !== candidate.state.goalId ||
       !validExecution(attempt.execution) || attempt.execution.runKey !== previous.runKey ||
       record.runKey !== previous.runKey || record.threadId !== summary.threadId || record.turnId !== summary.turnId) return null;
+  // Older unbudgeted prompts always sent their full input index. Budgeted
+  // receipts must identify the exact supplemental index, including its absence.
+  if (attempt.promptContext && (!Object.hasOwn(record.evidence ?? {}, 'additionalMaterials') ||
+      (record.evidence.additionalMaterials?.sha256 ?? null) !== (attempt.promptContext.materials?.sha256 ?? null))) return null;
   const fact = readExecution(dataDir, attempt);
   return fact.cleanupConfirmed && !fact.undispatchedRunKey && !fact.reroutedTurn && !fact.meteredUsage?.modelRerouted ? record : null;
 }
@@ -77,7 +81,8 @@ export function selectTaskPrompt(full, candidate, previous, execution, capabilit
       utf8Bytes: bytes, fingerprint: candidate.fingerprint, authority, chain: digest([delta ? chain : null, turnId, sha256]),
       ...(delta ? { baseline, previousRunKey: previous.runKey,
         referencedOwnerMessages: candidate.ownerConversation.length - ownerConversation.length } : {}),
-      evidence: candidate.state.evidence, goalContractVersion: candidate.state.goalContractVersion,
+      evidence: { ...candidate.state.evidence, additionalMaterials: candidate.state.evidence?.additionalMaterials ?? null },
+      goalContractVersion: candidate.state.goalContractVersion,
       ownerDeliveries: candidate.ownerConversation.map(m => {
         const messageHash = digest(m);
         return known.get(messageHash) ?? { messageHash, turnId, sha256 };
