@@ -1,8 +1,9 @@
 import { api } from './api.js';
 
-const change = new EventTarget();
+let change;
 let pending = null;
 export function listenReminderTarget(open) {
+  change ??= new EventTarget();
   const consume = () => { if (pending) open(pending.target, pending.applied); };
   change.addEventListener('open', consume); consume();
   return () => change.removeEventListener('open', consume);
@@ -28,7 +29,7 @@ export function connectReminderNavigation(ctx, { location = globalThis.location,
       const abort = () => finish(false);
       const entry = { target: notice.target, applied: () => finish(true) };
       pending = entry; signal.addEventListener('abort', abort, { once: true });
-      change.dispatchEvent(new Event('open'));
+      change?.dispatchEvent(new Event('open'));
     });
   }
   async function open(noticeId) {
