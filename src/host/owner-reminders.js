@@ -54,13 +54,20 @@ export class OwnerReminders {
       this.store.put(configStore, { id: 'error', message: null });
     });
     if (this.active && (!next[this.active.category] || this.config().destination !== this.active.destination)) this.abort?.abort();
-    this.schedule();
+    this.updateSubscription();
     return this.view();
   }
   start() {
     this.started = true;
-    this.store.events.on('event', this.onEvent);
-    this.schedule();
+    this.updateSubscription();
+  }
+  updateSubscription() {
+    const settings = this.started && this.notifier.supported && this.config();
+    const enabled = !!settings && categories.some(key => settings.categories[key]);
+    if (enabled && !this.listening) this.store.events.on('event', this.onEvent);
+    if (!enabled && this.listening) this.store.events.off('event', this.onEvent);
+    this.listening = enabled;
+    if (enabled) this.schedule();
   }
   schedule() {
     if (!this.started) return;
@@ -157,7 +164,7 @@ export class OwnerReminders {
   async close() {
     this.started = false;
     clearTimeout(this.retry);
-    this.store.events.off('event', this.onEvent);
+    this.updateSubscription();
     this.wake.emit('change');
     this.abort?.abort();
     await this.working;
