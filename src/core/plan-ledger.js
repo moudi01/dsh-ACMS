@@ -213,8 +213,10 @@ export function releaseSettledPlanningBills(engine) {
       store.transaction(() => {
         engine.fenced();
         const task = store.get('tasks', candidate.id);
-        if (task?.revision === candidate.revision) store.put('tasks', { ...task,
-          blocker: { kind: 'plan-approval', planId: task.blocker.planId, reason: error.message } });
+        if (task?.revision === candidate.revision) {
+          store.put('tasks', { ...task, blocker: { kind: 'plan-approval', planId: task.blocker.planId, reason: error.message } });
+          store.event('plan.approval.required', task.id, { planId: task.blocker.planId }, SYSTEM, { goalId: task.goalId });
+        }
       });
     }
   }

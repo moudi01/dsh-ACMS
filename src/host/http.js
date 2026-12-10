@@ -78,6 +78,22 @@ export function createRoutes(runtime) {
     dataDir: runtime.dataDir,
   } });
   const handlers = {
+    '/api/acms/owner-reminders': async request => {
+      const reminders = runtime.reminders;
+      assert(reminders, 'NOT_FOUND', '当前宿主未启用本机提醒服务。');
+      if (request.method === 'GET') {
+        const query = new URL(request.url).searchParams;
+        if (query.has('open')) return json({ notice: reminders.target(query.get('open')) });
+        if (query.has('watch')) return json({ id: await reminders.watch(request.signal) });
+        if (query.has('landing')) return json({ id: reminders.pending(false) });
+        return json(reminders.view());
+      }
+      const input = await body(request);
+      if (input.action === 'configure') return json(reminders.configure(input));
+      assert(input.action === 'opened' && typeof input.id === 'string', 'INVALID_INPUT', '未知本机提醒操作。');
+      reminders.acknowledge(input.id);
+      return json({ ok: true });
+    },
     '/api/acms/github': async request => {
       assert(runtime.github, 'GITHUB_CONFIG', '宿主未启用 GitHub 联动。');
       if (request.method === 'GET') {
@@ -259,7 +275,7 @@ export function createRoutes(runtime) {
       } });
     },
   };
-  return Object.entries(handlers).map(([path, handler]) => ({ path, methods: ['/api/acms/conversation','/api/acms/github'].includes(path) ? ['GET', 'POST'] : ['/api/acms/command', '/api/acms/model-details', '/api/acms/model-check', '/api/acms/pairing', '/api/acms/composition/archive', '/api/acms/composition/merge-preview', '/api/acms/artifact-links'].includes(path) ? ['POST'] : ['GET'], requestBody: 'buffered', fetch: async request => {
+  return Object.entries(handlers).map(([path, handler]) => ({ path, methods: ['/api/acms/conversation','/api/acms/github','/api/acms/owner-reminders'].includes(path) ? ['GET', 'POST'] : ['/api/acms/command', '/api/acms/model-details', '/api/acms/model-check', '/api/acms/pairing', '/api/acms/composition/archive', '/api/acms/composition/merge-preview', '/api/acms/artifact-links'].includes(path) ? ['POST'] : ['GET'], requestBody: 'buffered', fetch: async request => {
     try { return await handler(request); } catch (e) {
       const status = e.code === 'GITHUB_HTTP' ? e.details.status : e.code === 'GITHUB_UNAVAILABLE' ? 503 :
         e.code === 'ARTIFACT_TOO_LARGE' ? 413 : e.code === 'ARTIFACT_MISSING' ? 410 : ['NOT_FOUND'].includes(e.code) ? 404

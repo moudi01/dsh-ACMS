@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { reminderFor } from '../src/host/reminder-events.js';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -364,6 +365,10 @@ test('required delivery approval audits the exact new branch and survives restar
   assert.equal(s.goal.planApproval, undefined);
   await f.start();
   await s.ready();
+  const completed = f.store.db.prepare("SELECT type,goal_id,body FROM events WHERE goal_id=? AND type='goal.succeeded' ORDER BY seq DESC LIMIT 1").get(s.goal.id);
+  const decision = reminderFor(f.company, completed, category => category === 'decisions');
+  assert.deepEqual(decision.target, { goalId: s.goal.id });
+  assert.equal(decision.key, reminderFor(f.company, { ...completed, type: 'goal.delivery_approval.required' }, () => true).key);
   assert.equal(await git(f.source, 'rev-parse', 'HEAD'), base);
   const rejected = await success(await preview());
   assert.equal(rejected.selection.reviewId, null);

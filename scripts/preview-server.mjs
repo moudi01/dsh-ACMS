@@ -14,9 +14,10 @@ import { WorkspaceManager } from '../src/runtime/workspaces.js';
 import { SimulatedAdapter, defaultSimulation } from '../src/adapters/simulated.js';
 import { createRoutes } from '../src/host/http.js';
 import { createAgentApi } from '../src/host/agent-api.js';
+import { OwnerReminders } from '../src/host/owner-reminders.js';
 import { OWNER } from '../src/core/util.js';
 
-export async function startPreview({ seed = true, startEngine = true, agentApi = false } = {}) {
+export async function startPreview({ seed = true, startEngine = true, agentApi = false, notifier = { supported: false } } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'acms-ui-test-')); const source = path.join(root, 'source'); const dataDir = path.join(root, 'data');
   await mkdir(source); await writeFile(path.join(source, 'README.md'), '# Isolated UI test project\n');
   const store = new Store(path.join(dataDir, 'company.db')); const company = new Company(store);
@@ -47,6 +48,8 @@ export async function startPreview({ seed = true, startEngine = true, agentApi =
   const bundle = await build({ entryPoints: ['scripts/preview-entry.jsx'], bundle: true, format: 'iife', platform: 'browser', write: false, define: { 'process.env.NODE_ENV': '"production"' } });
   const client = await readFile('lib/client.js');
   const runtime = { dataDir, store, company, adapter, workspaces, engine, conversations };
+  runtime.reminders = new OwnerReminders(company, { notifier, webOrigin: () => 'http://127.0.0.1:' + server.address().port });
+  runtime.reminders.start();
   const agent = agentApi ? createAgentApi(runtime, { dataDir }) : null;
   if (agent) await agent.start();
   const routes = createRoutes(runtime); const pending = new Set();
@@ -66,7 +69,7 @@ export async function startPreview({ seed = true, startEngine = true, agentApi =
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   return { root, source, dataDir, company, engine, adapter, url: `http://127.0.0.1:${server.address().port}`,
-    agent, discoveryFile: agent?.discoveryFile ?? null,
-    async close() { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await Promise.allSettled([...pending]); if (agent) await agent.close(); await conversations.close(); if (startEngine) await engine.stop(); store.close(); },
+    agent, reminders: runtime.reminders, discoveryFile: agent?.discoveryFile ?? null,
+    async close() { await runtime.reminders.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await Promise.allSettled([...pending]); if (agent) await agent.close(); await conversations.close(); if (startEngine) await engine.stop(); store.close(); },
   };
 }

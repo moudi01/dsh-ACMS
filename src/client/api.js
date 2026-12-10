@@ -7,6 +7,9 @@ async function request(route, options = {}) {
   return value;
 }
 export const api = {
+  reminders: (query = {}, signal) => request('owner-reminders?' + new URLSearchParams(query), { signal }),
+  reminderAction: (input, signal) => request('owner-reminders', { method: 'POST', signal,
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) }),
   githubView: (scope, signal) => request('github?' + new URLSearchParams(scope), { signal }),
   githubAction: input => request('github', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) }),
   conversation: (input, signal) => request('conversation', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input), signal }),
