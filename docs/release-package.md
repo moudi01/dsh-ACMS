@@ -6,6 +6,10 @@
 
 清单的 `releaseNotesInPackage` 指向解包后以 `package/` 为根的本说明。请用 `commit` 标识手中的候选。CI 构建可通过 `workflow.url` 查看该次测试结果，本地打包时 `workflow` 为 `null`。
 
+## 本版本许可
+
+所有者确认本版本原始 ACMS 代码沿用私有许可。解包后的根包声明 `license: "UNLICENSED"` 和 `private: true`，内置的 `@acms/codex-runtime` 声明 MIT。打包时核对这三项声明，以及解包后的许可文件与候选提交中的文件是否一致。清单中的 `package` 和 `bundledRuntime` 记录两个包的许可信息。[根许可证](../LICENSE) · [运行库 MIT 许可证](../packages/codex-runtime/LICENSE) · [第三方许可说明](../THIRD_PARTY_NOTICES.md)
+
 ## 模型验收与已知限制
 
 2026-11-08 结项的第二轮发布对应提交 `e53ba09dd8ad9bcef49be1b95b0cfe643a251df2`。在真实安装宿主的隔离实例中，工作台关闭时通过 agent 接口提交目标，规划与执行实际选用了 DeepSeek flash。交付的 `result.txt` 含人工回复提供的标记。独立审查退回后，负责人协调原作者返工，独立复审通过。报告列出了冻结产物哈希和两次审查编号，未逐项记录配对协议或模型思考深度。[第二轮迭代发布与验收报告](iteration-2-release-report.md)
@@ -55,6 +59,12 @@ pwsh -File .\scripts\verify-release-install.ps1 `
 验收用独立的临时 DSH_HOME，从内置 `web` 模板创建 profile。脚本校验两个候选的哈希并离线安装锁定依赖，再通过真实 DSH `plugin add`、`plugin remove` 和 `--dump-config` 核对首次安装、重复安装、候选切换及卸载。卸载以 profile 注销和合成配置为准。pnpm 可能保留未挂载的本地链接。通过临时数据库中的执行状态记录核对部署门禁，再构建版本化宿主、验证入口并从配置备份回退。验收核对原有非 ACMS 配置、数据库及样例交付文件。结果记录候选提交、归档哈希和工具版本，临时 profile 在结束时清理。
 
 验收覆盖实际 CLI 注册及配置合成。宿主挂载、侧边栏、认证连接和模型执行由 [实际环境验收](validation.md#实际环境验收) 跟踪。
+
+## 数据与配置兼容
+
+本版宿主使用 SQLite schema 2，可在首次打开 schema 1 数据库时迁移到 2。升级前先核对目标版本、确认执行和 Git 集成已经清理，停止宿主并保存完整数据与 profile 备份。安装和升级会核对所涉及目录的在途状态，发布入口前再次核对。宿主启动时检查数据库 schema。[数据库迁移说明](agent-api.md) · [备份及升级检查清单](iteration-1-release-checklist.md)
+
+回退入口前需确认旧宿主支持当前数据库中的目标、任务和运行记录，以及当前 profile 的配置。相同的 schema 编号只能说明存储结构版本。旧宿主只读取 schema 1，或无法处理升级后新产生的业务状态时，应使用与旧版本匹配的升级前数据和配置备份，另行保留升级后的数据。[宿主入口回退](operations.md) · [备份恢复流程](operations.md#备份恢复与保留)
 
 ## 安装失败后的入口恢复
 

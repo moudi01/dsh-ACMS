@@ -1,6 +1,7 @@
 # Third-party notices
 
-Original ACMS source has no selected open-source license yet. See `LICENSE`.
+The original ACMS source in this release is proprietary (`UNLICENSED`).
+See `LICENSE`.
 
 `packages/codex-runtime/lib` and its isolated protocol tests are derived from `@deepseek-ai/dsh-subagent-codex` 0.2.1-rc.5.
 Copyright (c) 2026 DeepSeek. MIT license: `packages/codex-runtime/LICENSE`.
