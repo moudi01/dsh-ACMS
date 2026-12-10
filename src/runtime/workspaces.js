@@ -13,7 +13,7 @@ import { isProseFile } from './text-integrity.js';
 import { checkoutGitBundle, gitWorktreeFingerprint, publishGitDelivery, removeTemporary, verifiedGitBundle } from './git-delivery.js';
 import { checkoutComposition, composeGitVersions, selectedGitVersions, updateCompositionWorkspace, updateWorkspaceInput } from './git-composition.js';
 import { captureCopySnapshot, checkoutCopyComposition, composeCopyVersions, copyCheckInputs, copyContentHash, copyDeliveryFor, selectedCopyVersions, verifiedCopyDelivery } from './copy-composition.js';
-import { acceptedGoalComposition, compositionCheckContract, compositionMode, COPY_COMPOSITION, orderedCompositionTasks, usesComposition } from '../core/composite-delivery.js';
+import { acceptedGoalComposition, compositionCheckContract, compositionMode, COPY_COMPOSITION, orderedCompositionTasks, taskAutoMerge, usesComposition } from '../core/composite-delivery.js';
 import { deliveredWork, goalDeliveryHash } from '../core/goal-contract.js';
 import { taskSettledForGoal } from '../core/hierarchy.js';
 import { assertGoalOpen } from '../core/goal-control.js';
@@ -127,7 +127,7 @@ export class WorkspaceManager {
     const goal = task.goalId && this.company.store.get('goals', task.goalId);
     const source = await this.validateTaskProject(project, goal);
     if (usesComposition(goal) && ['work', 'repair'].includes(task.kind)) {
-      assert(goal.deliveryMode === compositionMode(project), 'COMPOSITE_PROJECT', '当前项目模式与完整候选不匹配。');
+      assert(goal.deliveryMode === compositionMode(project, goal), 'COMPOSITE_PROJECT', '当前项目模式与完整候选不匹配。');
       return goal.deliveryMode === COPY_COMPOSITION ? this.prepareCopyCompositionTask(task, attempt, goal, project, source)
         : this.prepareCompositionTask(task, attempt, goal, project, source);
     }
@@ -299,7 +299,8 @@ export class WorkspaceManager {
     if (task.requiresArtifacts) assert(declared.length > 0, 'MISSING_ARTIFACTS', 'This task requires a concrete deliverable');
     const source = task.workspace.path;
     const project = this.company.store.require('projects', task.projectId);
-    const gitDelivery = task.workspace.mode === 'git' && !project.autoMerge;
+    const goal = task.goalId && this.company.store.get('goals', task.goalId);
+    const gitDelivery = task.workspace.mode === 'git' && !taskAutoMerge(project, goal);
     const copyDelivery = task.workspace.mode === 'copy' && !!task.workspace.compositionInput;
     const copyDeliveryInputHash = copyDelivery ? await copyContentHash(source, attempt.signal) : null;
     const inputHash = copyDelivery ? copyDeliveryInputHash : task.checkIds.length || gitDelivery ? await inputFingerprint(source, attempt.signal).catch(error => {
@@ -508,8 +509,8 @@ export class WorkspaceManager {
   async integrate(task, isCurrent, execution) {
     const project = this.company.store.require('projects', task.projectId);
     const goal = task.goalId && this.company.store.get('goals', task.goalId);
-    if (usesComposition(goal)) assert(goal.deliveryMode === compositionMode(project), 'COMPOSITE_PROJECT', '当前项目模式与完整候选不匹配。');
-    if (!project.autoMerge) {
+    if (usesComposition(goal)) assert(goal.deliveryMode === compositionMode(project, goal), 'COMPOSITE_PROJECT', '当前项目模式与完整候选不匹配。');
+    if (!taskAutoMerge(project, goal)) {
       const available = { status: 'available', path: task.workspace.path, branch: task.workspace.branch };
       if (goal?.deliveryMode === COPY_COMPOSITION) {
         assert(task.copyDeliveryInputHash && task.workspace.mode === 'copy' && task.workspace.compositionBase === goal.compositionBase?.snapshot?.sha256,
@@ -577,7 +578,7 @@ export class WorkspaceManager {
   async recheckGoalComposition(goal, task, execution) {
     const store = this.company.store;
     const project = store.require('projects', task.projectId);
-    assert(goal.deliveryMode === compositionMode(project), 'COMPOSITE_PROJECT', '当前项目模式与完整候选不匹配。');
+    assert(goal.deliveryMode === compositionMode(project, goal), 'COMPOSITE_PROJECT', '当前项目模式与完整候选不匹配。');
     const source = await this.validateTaskProject(project, goal, execution.run);
     const current = store.require('goals', goal.id);
     const work = store.list('tasks').filter(item => item.goalId === goal.id && item.kind === 'work' &&
@@ -632,7 +633,7 @@ export class WorkspaceManager {
           preparation: project.preparation, identity, invoke: execution.run, readInputs: copy ? copyCheckInputs : undefined,
           signal: copy ? execution.signal : undefined }));
       }
-      const composition = { ...candidate, checkContract: compositionCheckContract(project), ledgerHash: goalDeliveryHash(current, delivered),
+      const composition = { ...candidate, checkContract: compositionCheckContract(project, current), ledgerHash: goalDeliveryHash(current, delivered),
         passed: checks.every(check => check.passed), checks };
       execution.checkpoint({ phase: 'checking', composition });
       if (!composition.passed) {

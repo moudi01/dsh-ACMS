@@ -42,6 +42,7 @@ function ownerRoutes(runtime, registered = createRoutes(runtime)) {
   }));
   return {
     preview: input => post('composition/merge-preview', input),
+    archive: input => post('composition/archive', input),
     command: (name, args) => post('command', { name, args, requestId: randomUUID() }),
     saveProject: args => post('command', { name: 'project.save', args, requestId: randomUUID() }),
     decision: (action, args, requestId = randomUUID()) => post('command', { name: `goal.candidate_merge.${action}`, args, requestId }),
@@ -61,7 +62,7 @@ async function failure(response, code, status = 409) {
   return body.error;
 }
 
-async function setup(t, { review, autoMerge = false, deliveryApproval = false, linked = false, nested = false } = {}) {
+async function setup(t, { review, autoMerge = false, deliveryApproval = false, templateApproval = false, linked = false, nested = false } = {}) {
   let revisionFeedback;
   const f = await fixture(t, async input => {
     const cwd = input.task.workspace.path;
@@ -91,7 +92,9 @@ async function setup(t, { review, autoMerge = false, deliveryApproval = false, l
   if (linked) await git(f.source, 'worktree', 'add', source, 'delivery');
   const project = linked ? f.command('project.save', { name: 'Linked delivery project', repoRoot: source, mode: 'git', checks, autoMerge, deliveryApproval })
     : f.command('project.save', { id: f.project.id, autoMerge, ...(deliveryApproval ? { deliveryApproval } : {}) });
-  const goal = f.command('goal.create', { projectId: project.id, templateId: review ? 'base' : f.template.id, plan: false,
+  const templateId = review ? 'base' : f.template.id;
+  if (templateApproval) f.command('workflow.publish', { id: templateId, deliveryApproval: true });
+  const goal = f.command('goal.create', { projectId: project.id, templateId, plan: false,
     title: 'Owner acceptance', description: 'Assemble verified Git changes', acceptance: 'Merge the exact accepted source tree',
     ...(autoMerge || deliveryApproval ? {} : { deliveryMode: 'git-composite' }) });
   const task = f.task({ goalId: goal.id });
@@ -541,7 +544,7 @@ test('delivery approval is independently snapshotted from a project or published
   const gated = await success(await routes.command('goal.create', args));
   assert.deepEqual(gated.deliveryApproval, { project: false, template: true });
   assert.equal(gated.planApproval, undefined);
-  await failure(await routes.saveProject({ id: s.project.id, autoMerge: true }), 'DELIVERY_APPROVAL_PROJECT');
+  assert.equal((await success(await routes.saveProject({ id: s.project.id, autoMerge: true }))).autoMerge, true);
   await failure(await routes.saveProject({ id: s.project.id, checks: [] }), 'DELIVERY_APPROVAL_PROJECT');
   const copyRoot = path.join(f.root, 'copy-project');
   await fs.mkdir(copyRoot);
@@ -554,6 +557,51 @@ test('delivery approval is independently snapshotted from a project or published
   assert.equal(planOnly.deliveryApproval, undefined);
   assert.equal(planOnly.planApproval.template, true);
   assert.deepEqual(f.store.require('goals', gated.id).deliveryApproval, gated.deliveryApproval);
+});
+
+test('an automatic Git project holds only gated goals for approval and retains existing goal decisions', async t => {
+  const s = await setup(t, { autoMerge: true, templateApproval: true });
+  const { f, routes, base } = s;
+  assert.deepEqual(s.goal.deliveryApproval, { project: false, template: true });
+  assert.equal(f.goal.deliveryApproval, undefined);
+  await f.start();
+  const selected = await s.ready();
+  assert.equal(await git(f.source, 'rev-parse', 'HEAD'), base);
+  assert.equal(f.store.require('tasks', s.task.id).integration.status, 'available');
+  await failure(await routes.saveProject({ id: s.project.id, checks: [] }), 'DELIVERY_APPROVAL_PROJECT');
+  const archive = await success(await routes.archive({ goalId: s.goal.id, version: selected.version, deliveryHash: selected.deliveryHash }));
+  assert.equal(archive.version, selected.version);
+  assert(archive.archiveSha256);
+  const preview = await success(await s.preview());
+  await success(await routes.saveProject({ id: s.project.id, deliveryApproval: true, planApproval: true }));
+  const args = { projectId: s.project.id, templateId: f.template.id, title: 'Both gates', description: 'Build a sample', acceptance: 'Pass checks' };
+  const combined = await success(await routes.command('goal.create', args));
+  assert.deepEqual(combined.deliveryApproval, { project: true, template: true });
+  assert.equal(combined.planApproval.project, true);
+  await success(await routes.command('goal.pause', { id: combined.id }));
+  await success(await routes.command('workflow.publish', { id: f.template.id, deliveryApproval: false }));
+  assert.deepEqual(s.current().deliveryApproval, s.goal.deliveryApproval);
+  assert.deepEqual(f.store.require('goals', combined.id).deliveryApproval, combined.deliveryApproval);
+  const directTask = f.task({ goalId: f.goal.id });
+  f.engine.kick();
+  await until(() => f.store.require('tasks', directTask.id).status === 'succeeded', 75000, taskWaitDiagnostics(f, directTask.id));
+  const directHead = await git(f.source, 'rev-parse', 'HEAD');
+  assert.notEqual(directHead, base);
+  assert.equal(f.store.require('tasks', directTask.id).integration.integratedCommit, directHead);
+  assert.equal(s.current().candidateMerge.status, 'previewed');
+  await absent(f.source, preview.targetRef);
+  await success(await routes.saveProject({ id: s.project.id, deliveryApproval: false, planApproval: false }));
+  const ordinary = await success(await routes.command('goal.create', { ...args, plan: false }));
+  assert.equal(ordinary.deliveryMode, undefined);
+  assert.equal(ordinary.deliveryApproval, undefined);
+  await failure(await routes.decision('confirm', s.confirmArgs(preview)), 'DELIVERY_APPROVAL_REQUIRED');
+  await success(await routes.saveProject({ id: s.project.id, autoMerge: false }));
+  await success(await routes.decision('approve', approvalArgs(s, preview, 'Verified the gated candidate')));
+  const applied = await s.waitMerge('applied');
+  assert.equal(await git(f.source, 'rev-parse', preview.targetRef), applied.result.integratedCommit);
+  assert.equal(await git(f.source, 'rev-parse', preview.targetRef + '^{tree}'), preview.selection.tree);
+  assert.equal(await git(f.source, 'rev-parse', 'HEAD'), directHead);
+  assert.equal(s.applyCalls(), 1);
 });
 
 test('owner approves and advances only the selected branch in an isolated bare delivery repository', async t => {

@@ -4,8 +4,9 @@ import { assert, digest, id } from './util.js';
 export const GIT_COMPOSITION = 'git-composite';
 export const COPY_COMPOSITION = 'copy-composite';
 export const usesComposition = goal => [GIT_COMPOSITION, COPY_COMPOSITION].includes(goal?.deliveryMode);
-export const supportsGitComposition = project => project?.mode === 'git' && !project.autoMerge;
-export const compositionMode = project => supportsGitComposition(project) ? GIT_COMPOSITION
+export const taskAutoMerge = (project, goal) => goal?.deliveryApproval ? false : project?.autoMerge;
+export const supportsGitComposition = (project, goal) => project?.mode === 'git' && !taskAutoMerge(project, goal);
+export const compositionMode = (project, goal) => supportsGitComposition(project, goal) ? GIT_COMPOSITION
   : project?.mode === 'copy' && !project.autoMerge ? COPY_COMPOSITION : null;
 
 export function newCompositionCheck(store, goal) {
@@ -13,8 +14,8 @@ export function newCompositionCheck(store, goal) {
   return task ? { id: id('composition'), taskId: task.id, status: 'queued' } : null;
 }
 
-export function compositionCheckContract(project) {
-  return digest({ root: project.repoRoot, mode: project.mode, autoMerge: !!project.autoMerge,
+export function compositionCheckContract(project, goal) {
+  return digest({ root: project.repoRoot, mode: project.mode, autoMerge: !!taskAutoMerge(project, goal),
     checks: project.checks, preparation: project.preparation ?? null });
 }
 
@@ -23,7 +24,7 @@ export function acceptedGoalComposition(store, goal, { project, roots, standardH
   if (!usesComposition(goal) || !candidate?.passed || goal.compositionRecheck ||
       !candidate.checks?.length || !candidate.checks.every(check => check.passed && check.cleanupConfirmed === true)) return null;
   const configured = project === undefined ? store.get('projects', goal.projectId) : project;
-  if (goal.deliveryMode !== compositionMode(configured) || candidate.checkContract !== compositionCheckContract(configured)) return null;
+  if (goal.deliveryMode !== compositionMode(configured, goal) || candidate.checkContract !== compositionCheckContract(configured, goal)) return null;
   const copy = goal.deliveryMode === COPY_COMPOSITION;
   if (copy ? !candidate.snapshot || candidate.contentHash !== candidate.snapshot.sha256 ||
       candidate.baseHash !== goal.compositionBase?.snapshot?.sha256

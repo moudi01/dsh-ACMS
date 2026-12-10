@@ -24,7 +24,7 @@ function publicationEvidence(company, project, goal, candidate, deliveryHash) {
     candidateVersion: request.selection?.version ?? null, deliveryHash: request.selection?.deliveryHash ?? null,
     appliedCommit: request.result?.integratedCommit ?? null,
     matchesCurrentDelivery: !!candidate && request.selection?.version === candidate.version && request.selection?.deliveryHash === deliveryHash,
-    matchesCurrentProjectPolicy: !!project && request.policy === candidateMergePolicy(company, project, request.targetMode),
+    matchesCurrentProjectPolicy: !!project && request.policy === candidateMergePolicy(company, project, request.targetMode, goal),
     approvalFingerprint: request.approvalFingerprint ?? null, approvalDecision: approval?.action ?? null,
   };
 }
