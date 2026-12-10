@@ -54,7 +54,7 @@ function approvedDelivery(company, goal, request) {
 function matchesConfirmationArguments(request, args) {
   return !!request && (request.id ?? request.previewId) === args.previewId && request.targetRef === args.targetRef &&
     request.basisRef === args.basisRef && request.basisHead === args.basisHead &&
-    (request.targetMode ?? 'new') === (args.targetMode ?? 'new') && (request.targetMode !== 'bare' || request.targetRoot === args.targetRoot) &&
+    (request.targetMode ?? 'new') === (args.targetMode ?? 'new') && (!['bare', 'checkout'].includes(request.targetMode) || request.targetRoot === args.targetRoot) &&
     request.selection.version === args.version && request.selection.deliveryHash === args.deliveryHash;
 }
 
@@ -142,7 +142,7 @@ function recordDecision(company, goal, request, actor, decision) {
   company.store.put('goals', { ...goal, candidateMerge: request });
   company.store.event('goal.candidate_merge.' + decision, goal.id, {
     previewId: request.id, version: request.selection.version, targetRef: request.targetRef, basisRef: request.basisRef, basisHead: request.basisHead,
-    ...(request.targetMode === 'bare' ? { targetMode: 'bare', targetRoot: request.targetRoot } : {}),
+    ...(request.targetMode && request.targetMode !== 'new' ? { targetMode: request.targetMode, targetRoot: request.targetRoot } : {}),
   }, actor, { goalId: goal.id });
   return request;
 }

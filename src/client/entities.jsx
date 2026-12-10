@@ -43,7 +43,7 @@ function CandidateDownload({ goal }) {
 
 const mergeLabels = { previewed: '等待所有者确认', queued: '已确认，等待执行', preparing: '正在核对分支创建条件',
   applying: '正在创建交付分支', reconciling: '等待核对 Git 结果', applied: '已创建交付分支', rejected: '已拒绝', cancelled: '已撤回', failed: '创建交付分支失败' };
-const bareMergeLabels = { preparing: '正在核对裸仓库和目标分支', applying: '正在更新目标分支', applied: '已更新目标分支', failed: '目标分支更新失败' };
+const existingMergeLabels = { preparing: '正在核对目标分支', applying: '正在更新目标分支', applied: '已更新目标分支', failed: '目标分支更新失败' };
 const mergeChanges = { A: '新增', M: '修改', D: '删除', T: '类型变更' };
 
 const ownerDeliveryDecision = { approve: '批准交付', reject: '拒绝交付', revise: '退回修改' };
@@ -56,10 +56,12 @@ function CandidateMerge({ goal, approvals, deliveryRepository, act, busy }) {
   const [reason, setReason] = useState('');
   const request = goal.candidateMerge;
   const gated = !!goal.deliveryApproval;
-  const selectedMode = deliveryRepository ? mode : 'new';
+  const selectedMode = mode === 'bare' && !deliveryRepository ? 'new' : mode;
   const bare = selectedMode === 'bare';
+  const checkout = selectedMode === 'checkout';
   const bareRequest = request?.targetMode === 'bare';
-  const heading = gated ? '人工交付审批' : deliveryRepository || bareRequest ? '交付 Git 候选' : '创建 Git 交付分支';
+  const existingRequest = bareRequest || request?.targetMode === 'checkout';
+  const heading = gated ? '人工交付审批' : '交付 Git 候选';
   const selected = goal.finalComposition;
   const returned = !!selected && goal.deliveryApproval?.returnedVersions?.includes(selected.version);
   const name = branch.trim();
@@ -69,7 +71,7 @@ function CandidateMerge({ goal, approvals, deliveryRepository, act, busy }) {
   const decision = (action, args, notice) => act(`goal.candidate_merge.${action}`, { id: goal.id, previewId: request.id, ...args }, notice);
   const approvalArgs = () => ({ targetRef: request.targetRef, basisRef: request.basisRef, basisHead: request.basisHead,
     version: request.selection.version, deliveryHash: request.selection.deliveryHash,
-    ...(bareRequest ? { targetMode: 'bare', targetRoot: request.targetRoot } : {}),
+    ...(existingRequest ? { targetMode: request.targetMode, targetRoot: request.targetRoot } : {}),
     ...(gated ? { approvalFingerprint: request.approvalFingerprint, reason: reason.trim() } : {}) });
   const decideApproval = async (action, notice) => {
     try { if (await decision(action, approvalArgs(), notice)) setReason(''); } catch {}
@@ -85,29 +87,30 @@ function CandidateMerge({ goal, approvals, deliveryRepository, act, busy }) {
   };
   const busyReason = busy || loading ? '正在保存，请稍候。' : '';
   const confirmReason = !current ? '验收版本已变化，请重新预览。' :
-    (bareRequest !== bare || (name && basisRef !== request.basisRef)) ? '交付方式或分支已变化，请重新预览。' : '';
+    ((request.targetMode ?? 'new') !== selectedMode || (name && basisRef !== request.basisRef)) ? '交付方式或分支已变化，请重新预览。' : '';
   const approvalReason = busyReason || confirmReason || (!reason.trim() ? '请填写交付审批理由。' : '');
   return <section aria-label={heading} className="acms-review-state">
     <h4>{heading}</h4>
     {returned && <p role="status">此版本已退回。请编辑需修改的交付任务并重新执行，完成新版本的联合检查和模板要求的审查后再审批。</p>}
     {gated && !selected && !request && <p>等待完整候选通过联合检查和模板要求的审查。</p>}
     {selected && !active && !returned && <>
-      {deliveryRepository && <Field label="候选交付方式"><select value={mode} onChange={event => setMode(event.target.value)}>
-        <option value="new">在源仓库创建新交付分支</option><option value="bare">更新裸交付仓库中的现有分支</option>
-      </select></Field>}
+      <Field label="候选交付方式"><select value={selectedMode} onChange={event => setMode(event.target.value)}>
+        <option value="new">在源仓库创建新交付分支</option><option value="checkout">更新项目当前检出的分支及工作文件</option>
+        {deliveryRepository && <option value="bare">更新裸交付仓库中的现有分支</option>}
+      </select></Field>
       {bare && <p>裸交付仓库 <code>{deliveryRepository.targetRoot}</code></p>}
-      <Field label={bare ? '目标 Git 分支' : '基准 Git 分支'} hint={bare ? '输入裸交付仓库中已有的本地分支。' : '输入现有的本地分支。确认后，ACMS 会基于它当前的 HEAD 创建新的交付分支。'}><input value={branch} onChange={event => setBranch(event.target.value)} placeholder="例如 refs/heads/main" /></Field>
-      <ActionButton reason={busyReason || (!name ? '请填写分支。' : '')} onClick={preview}>{bare ? '预览目标分支更新' : '预览交付分支'}</ActionButton>
+      <Field label={bare || checkout ? '目标 Git 分支' : '基准 Git 分支'} hint={bare ? '输入裸交付仓库中已有的本地分支。' : checkout ? '输入项目工作副本当前检出的分支。确认后，该分支、索引和工作文件一起更新到候选版本。' : '输入现有的本地分支。确认后，ACMS 会基于它当前的 HEAD 创建新的交付分支。'}><input value={branch} onChange={event => setBranch(event.target.value)} placeholder="例如 refs/heads/main" /></Field>
+      <ActionButton reason={busyReason || (!name ? '请填写分支。' : '')} onClick={preview}>{bare || checkout ? '预览目标分支更新' : '预览交付分支'}</ActionButton>
     </>}
     {error && <p role="alert">{error}</p>}
     {request && <>
       <p role="status">{request.status === 'returned' ? '已退回修改' : gated && request.status === 'previewed' ? '等待所有者批准交付' :
-        request.result?.proof === 'target-tree' ? '目标分支已包含此候选' : (bareRequest && bareMergeLabels[request.status]) || mergeLabels[request.status]}{active && request.stopRequested && ' · 已请求撤回'}</p>
+        request.result?.proof === 'target-tree' ? '目标分支已包含此候选' : (existingRequest && existingMergeLabels[request.status]) || mergeLabels[request.status]}{active && request.stopRequested && ' · 已请求撤回'}</p>
       {request.reason && <p className="acms-sectionnote">{request.reason}</p>}
       <dl className="acms-definition">
-        {bareRequest ? <><dt>裸交付仓库</dt><dd><code>{request.targetRoot}</code></dd></> : <><dt>基准分支</dt><dd><code>{request.basisRef}</code></dd></>}
-        <dt>{bareRequest ? '目标 HEAD' : '基准 HEAD'}</dt><dd><code>{request.basisHead}</code></dd>
-        <dt>{bareRequest ? '目标分支' : '新交付分支'}</dt><dd><code>{request.targetRef}</code></dd>
+        {existingRequest ? <><dt>{bareRequest ? '裸交付仓库' : '项目工作副本'}</dt><dd><code>{request.targetRoot}</code></dd></> : <><dt>基准分支</dt><dd><code>{request.basisRef}</code></dd></>}
+        <dt>{existingRequest ? '目标 HEAD' : '基准 HEAD'}</dt><dd><code>{request.basisHead}</code></dd>
+        <dt>{existingRequest ? '目标分支' : '新交付分支'}</dt><dd><code>{request.targetRef}</code></dd>
         <dt>候选版本</dt><dd><code>{request.selection.version}</code></dd>
         <dt>交付合同</dt><dd>v{request.selection.contractVersion}</dd>
         <dt>最终审查</dt><dd>{request.selection.reviewId ? <>已通过 · <code>{request.selection.reviewId}</code></> : '模板无需最终审查'}</dd>
@@ -130,7 +133,7 @@ function CandidateMerge({ goal, approvals, deliveryRepository, act, busy }) {
         </>}
         {!gated && request.status === 'previewed' && <>
           <ActionButton reason={busyReason || confirmReason} onClick={() => decision('confirm', approvalArgs(),
-            bareRequest ? '已确认更新目标分支，等待 Git 核对' : '已确认创建交付分支，等待 Git 核对').catch(() => {})}>{bareRequest ? '确认更新目标分支' : '确认创建交付分支'}</ActionButton>
+            existingRequest ? '已确认更新目标分支，等待 Git 核对' : '已确认创建交付分支，等待 Git 核对').catch(() => {})}>{existingRequest ? '确认更新目标分支' : '确认创建交付分支'}</ActionButton>
           <ActionButton reason={busyReason} onClick={() => decision('reject', {}, '已拒绝该交付分支预览').catch(() => {})}>拒绝预览</ActionButton>
         </>}
         {active && <ActionButton reason={busyReason || (request.stopRequested ? '正在核对撤回结果。' : '')}

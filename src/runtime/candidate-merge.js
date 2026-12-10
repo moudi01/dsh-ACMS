@@ -11,6 +11,7 @@ import { run } from './workspaces.js';
 import { assertBareDeliveryFence, assertBareMetadataPaths, assertBareRepositoryPolicy, bareFenceRef, bareHooksArgs, barePolicyArgs,
   inspectBareDeliveryTarget } from './bare-delivery-target.js';
 import { assertSourceDeliveryTarget, assertSourceReferencePolicy, sourceDeliveryTargetIdentity, sourceGitPathArgs, sourceGitPaths } from './source-delivery-target.js';
+import { verifyCheckedOutDelivery } from './checked-out-delivery.js';
 
 const maximumDiff = 4 * 1024 * 1024;
 const gitList = ['worktree', 'list', '--porcelain', '-z'];
@@ -70,7 +71,7 @@ async function inspectBasis(workspaces, project, goal, selection, ref, invoke, t
     ? await inspectBareDeliveryTarget(workspaces, project.deliveryRepository?.targetRoot, invoke) : { targetRoot: source };
   if (targetMode === 'bare') assert(target.targetIdentity === project.deliveryRepository?.targetIdentity,
     'BARE_TARGET_CHANGED', '裸交付仓库目录已变化。请恢复原仓库，或在项目设置中重新授权。');
-  else if (requiresDeliveryApproval(goal)) {
+  else if (targetMode === 'checkout' || requiresDeliveryApproval(goal)) {
     target.targetGitPaths = sourceGitPaths(await git(invoke, sourceGitPathArgs, source));
     target.targetIdentity = sourceDeliveryTargetIdentity(source, target.targetGitPaths);
     assertSourceReferencePolicy(await git(invoke, bareHooksArgs, source));
@@ -87,7 +88,9 @@ async function inspectBasis(workspaces, project, goal, selection, ref, invoke, t
   const base = await git(invoke, ['rev-parse', '--verify', selection.baseCommit + '^{tree}'], source);
   assert(tree === base || tree === selection.tree, 'TARGET_BASE_CHANGED',
     '所选基准分支的文件树已不同于候选基线。请基于该分支生成并联合核验新候选。');
-  return { ...target, basisRef: ref, basisHead: head, basisTree: tree, ...(targetMode === 'bare' ? { targetMode } : {}) };
+  const basis = { ...target, basisRef: ref, basisHead: head, basisTree: tree, ...(targetMode && targetMode !== 'new' ? { targetMode } : {}) };
+  if (targetMode === 'checkout') await verifyCheckedOutDelivery(basis, invoke);
+  return basis;
 }
 
 export function assertCandidateBranchWrite(record, executable) {
@@ -116,7 +119,9 @@ export function assertCandidateBranchWrite(record, executable) {
       assertBareMetadataPaths(directories.commonDir, targetRef);
       assertSourceReferencePolicy(check(bareHooksArgs));
     }
-    assertNewTarget(worktrees(invoke(gitList).stdout), targetRef, invoke(['rev-parse', '--verify', '--quiet', targetRef], true).status);
+    if (record.targetMode === 'checkout') {
+      assert(targetRef === basisRef && check(['symbolic-ref', '--no-recurse', 'HEAD']) === targetRef, 'TARGET_CHANGED', '项目检出分支已变化，请重新预览。');
+    } else assertNewTarget(worktrees(invoke(gitList).stdout), targetRef, invoke(['rev-parse', '--verify', '--quiet', targetRef], true).status);
   }
   assert(check(verifiedRef(basisRef)) === basisHead && check(['rev-parse', '--verify', basisHead + '^{tree}']) === basisTree &&
     check(['rev-parse', '--verify', integratedCommit + '^{tree}']) === targetCandidateTree &&
@@ -166,7 +171,7 @@ async function changes(goal, target, checkout, invoke) {
 export async function previewCandidateMerge(company, workspaces, input, signal) {
   const ref = basisRef(input.basisRef);
   const targetMode = input.targetMode ?? 'new';
-  assert(['new', 'bare'].includes(targetMode), 'INVALID_INPUT', '请选择支持的候选交付方式。');
+  assert(['new', 'bare', 'checkout'].includes(targetMode), 'INVALID_INPUT', '请选择支持的候选交付方式。');
   const goal = company.store.require('goals', input.goalId);
   const project = company.store.require('projects', goal.projectId);
   const selection = candidateMergeSelection(company, goal);
@@ -179,7 +184,7 @@ export async function previewCandidateMerge(company, workspaces, input, signal) 
   const policy = candidateMergePolicy(company, project, targetMode);
   const target = await inspectBasis(workspaces, project, goal, selection, ref, invoke, targetMode);
   const previewId = id('candidate_preview');
-  const targetRef = targetMode === 'bare' ? ref : 'refs/heads/acms-deliveries/' + previewId.slice('candidate_preview_'.length);
+  const targetRef = targetMode === 'new' ? 'refs/heads/acms-deliveries/' + previewId.slice('candidate_preview_'.length) : ref;
   const taskId = goal.composition.inputs[0]?.taskId;
   assert(taskId, 'CANDIDATE_NOT_READY', '候选缺少已选任务。');
   const { parent, directory } = await scratch(workspaces, 'owner-preview-');
@@ -200,7 +205,7 @@ export async function previewCandidateMerge(company, workspaces, input, signal) 
       if (requiresDeliveryApproval(current)) request.approvalFingerprint = deliveryApprovalFingerprint(request);
       company.store.put('goals', { ...current, candidateMerge: request });
       company.store.event('goal.candidate_merge.previewed', goal.id, { previewId: request.id, selection, targetRef,
-        basisRef: ref, basisHead: target.basisHead, ...(targetMode === 'bare' ? { targetMode, targetRoot: target.targetRoot } : {}) }, OWNER, { goalId: goal.id });
+        basisRef: ref, basisHead: target.basisHead, ...(targetMode !== 'new' ? { targetMode, targetRoot: target.targetRoot } : {}) }, OWNER, { goalId: goal.id });
       return request;
     });
   } finally { await removeTemporary(directory, parent); }
@@ -213,7 +218,7 @@ export async function checkCandidateMergeConfirmation(company, workspaces, args,
   const invoke = gitInvoker(run, signal);
   const target = await inspectBasis(workspaces, project, goal, request.selection, request.basisRef, invoke, request.targetMode);
   assert(matchesTarget(target, request), 'TARGET_CHANGED', '基准 HEAD 已变化，请重新预览和确认。');
-  if (request.targetMode !== 'bare') await verifyNewBranch(target, request.targetRef, invoke);
+  if (!request.targetMode || request.targetMode === 'new') await verifyNewBranch(target, request.targetRef, invoke);
 }
 
 export async function applyConfirmedCandidate(company, workspaces, goal, request, execution) {
@@ -223,7 +228,7 @@ export async function applyConfirmedCandidate(company, workspaces, goal, request
   const verifyTarget = async () => {
     const target = await inspectBasis(workspaces, project, goal, selection, request.basisRef, invoke, request.targetMode);
     assert(matchesTarget(target, request), 'TARGET_CHANGED', '基准 HEAD 已变化，请重新预览和确认。');
-    if (request.targetMode !== 'bare') await verifyNewBranch(target, request.targetRef, invoke);
+    if (!request.targetMode || request.targetMode === 'new') await verifyNewBranch(target, request.targetRef, invoke);
     return target;
   };
   const target = await verifyTarget();
@@ -231,10 +236,11 @@ export async function applyConfirmedCandidate(company, workspaces, goal, request
   let retain = false;
   try {
     const checkout = await loadTrees(goal, workspaces.dataDir, target, directory, invoke, execution.signal);
-    if (request.targetMode === 'bare' && target.basisTree === selection.tree) {
+    if (['bare', 'checkout'].includes(request.targetMode) && target.basisTree === selection.tree) {
       await verifyTarget();
       execution.checkpoint({ ...target, targetRef: request.targetRef });
-      return { status: 'merged', proof: 'target-tree', targetRef: request.targetRef, integratedCommit: target.basisHead, actualHead: target.basisHead };
+      return { status: 'merged', proof: 'target-tree', targetRef: request.targetRef, integratedCommit: target.basisHead, actualHead: target.basisHead,
+        ...(request.targetMode === 'checkout' ? { checkoutVerified: true } : {}) };
     }
     const commit = await git(invoke, ['-c', 'user.name=ACMS', '-c', 'user.email=acms@localhost', '-c', 'commit.gpgSign=false',
       'commit-tree', selection.tree, '-p', target.basisHead, '-m', `ACMS owner confirmation ${request.id}`], checkout);

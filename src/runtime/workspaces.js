@@ -17,6 +17,7 @@ import { acceptedGoalComposition, compositionCheckContract, compositionMode, COP
 import { deliveredWork, goalDeliveryHash } from '../core/goal-contract.js';
 import { taskSettledForGoal } from '../core/hierarchy.js';
 import { assertGoalOpen } from '../core/goal-control.js';
+import { verifyCheckedOutDelivery, verifyCheckoutPaths } from './checked-out-delivery.js';
 
 export function inside(root, target) { const rel = path.relative(root, target); return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel)); }
 const dependencyPath = filename => filename.split(/[/\\]/).some(part => part.toLowerCase() === 'node_modules');
@@ -656,16 +657,29 @@ export class WorkspaceManager {
     if (record.candidateMergeId) assert(path.relative(await fs.realpath(targetRoot), targetRoot) === '',
       'TARGET_CHANGED', '无法核对已确认的项目目录，请恢复原目录后重新核对。');
     const observed = await invoke('git', record.candidateMergeId ? ['rev-parse', '--verify', '--quiet', targetRef] : ['rev-parse', '--verify', targetRef], targetRoot);
-    if (record.candidateMergeId && observed.code === 1 && !observed.timedOut) return { status: 'unchanged', actualHead: null, targetRef };
+    if (record.candidateMergeId && observed.code === 1 && !observed.timedOut) return {
+      status: record.targetMode === 'checkout' ? 'unknown' : 'unchanged', actualHead: null, targetRef };
     assert(observed.code === 0 && !observed.timedOut, 'GIT_ERROR', observed.stderr || 'Unable to verify the integration target');
     const actualHead = observed.stdout.trim();
+    if (record.targetMode === 'checkout') {
+      // A crash can leave the checkout updated before the ref commits. A
+      // later owner edit must also survive every recovery attempt.
+      try {
+        await verifyCheckedOutDelivery({ ...record, basisHead: actualHead }, invoke);
+        if (actualHead === record.basisHead) await verifyCheckoutPaths(record, invoke);
+      }
+      catch (error) {
+        throw new AcmsError('TARGET_CHANGED', '请先保留本地修改，核对项目所选分支、索引与工作文件，使其与当前 HEAD 一致后点击「重新核对交付结果」。' + error.message);
+      }
+    }
     const ancestry = await invoke('git', ['merge-base', '--is-ancestor', integratedCommit, actualHead], targetRoot);
     assert(!ancestry.timedOut && [0, 1].includes(ancestry.code), 'GIT_ERROR', ancestry.stderr || 'Unable to verify the candidate commit');
     const reflog = ancestry.code === 0 ? '' : await git(['reflog', 'show', '--format=%H', '-n', '1000', targetRef], targetRoot, undefined, invoke);
     if (ancestry.code === 0 || reflog.split(/\r?\n/).includes(integratedCommit)) {
-      return { status: 'merged', proof: ancestry.code === 0 ? 'target-history' : 'target-reflog', actualHead, targetRef, commit, integratedCommit, checks, candidate };
+      return { status: 'merged', proof: ancestry.code === 0 ? 'target-history' : 'target-reflog', actualHead, targetRef, commit, integratedCommit, checks, candidate,
+        ...(record.targetMode === 'checkout' ? { checkoutVerified: true } : {}) };
     }
-    if (record.candidateMergeId) return { status: record.targetMode === 'bare' && actualHead === record.basisHead ? 'unchanged' : 'target-changed', actualHead, targetRef };
+    if (record.candidateMergeId) return { status: ['bare', 'checkout'].includes(record.targetMode) && actualHead === record.basisHead ? 'unchanged' : 'target-changed', actualHead, targetRef };
     const actual = await this.integrationTarget(targetRoot, invoke);
     return { status: actual.targetRef === targetRef && actual.targetHead === targetHead && !actual.targetStatus ? 'unchanged' : 'unknown', actualHead, targetRef };
   }

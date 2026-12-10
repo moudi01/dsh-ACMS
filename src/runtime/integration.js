@@ -84,7 +84,7 @@ function settleCandidateMerge(engine, record, { result, error, reason, observed,
     saveRequest({ status: 'applied', reason: null, result });
     engine.store.event('goal.candidate_merge.applied', goal.id, { previewId: record.candidateMergeId, version: record.candidateVersion,
       confirmedBy: record.confirmedBy, targetRef: record.targetRef, basisRef: record.basisRef, basisHead: record.basisHead, actualHead: result.actualHead,
-      ...(record.targetMode === 'bare' ? { targetMode: 'bare', targetRoot: record.targetRoot } : {}),
+      ...(record.targetMode && record.targetMode !== 'new' ? { targetMode: record.targetMode, targetRoot: record.targetRoot } : {}),
       integratedCommit: result.integratedCommit }, SYSTEM, { goalId: goal.id });
     return;
   }
@@ -161,7 +161,7 @@ async function clearCommand(engine, record, field, file) {
 async function inspect(engine, record) {
   if (record.bareFence) assertBareTargetIdentity(record.targetRoot, record.targetIdentity);
   else if (record.candidateMergeId && record.targetGitPaths) assertSourceDeliveryTarget(record.targetRoot, record.targetIdentity, record.targetGitPaths);
-  return engine.workspaces.inspectIntegration(record, async (command, args, cwd) => {
+  return engine.workspaces.inspectIntegration(record, async (command, args, cwd, options) => {
     const inspectionCommandId = id('command');
     const cleanupReceipt = receipt(engine, inspectionCommandId);
     await mkdir(path.dirname(cleanupReceipt), { recursive: true });
@@ -169,7 +169,7 @@ async function inspect(engine, record) {
     let cleanupUnknown = false;
     try {
       return await engine.workspaces.runIntegrationCommand(command, args, cwd, {
-        timeout: 5000, cleanupReceipt, beforeStart: () => engine.fenced(),
+        maxOutput: options?.maxOutput, timeout: 5000, cleanupReceipt, beforeStart: () => engine.fenced(),
         ...(record.candidateMergeId ? { env: candidateGitEnvironment() } : {}),
       });
     } catch (error) {
@@ -390,7 +390,10 @@ export async function executeIntegration(engine, taskId, compositionRecheckId = 
         const args = ownerOptions ? [...(bare ? ['--git-dir=.', '-c', 'core.bare=true', '-c', 'user.name=ACMS', '-c', 'user.email=acms@localhost'] : []),
           '-c', 'core.hooksPath=' + ownerOptions.hooks, 'update-ref', '--stdin', ...(bare ? ['--create-reflog'] : []), '-m', ownerOptions.message]
           : ['merge', '--ff-only', candidate];
-        const input = ownerOptions ? ['start', 'option no-deref',
+        // Updating HEAD itself locks both its symbolic binding and the branch
+        // it names. The prepared hook checks that binding before checkout.
+        const input = ownerOptions?.targetMode === 'checkout' ? ['start', `update HEAD ${candidate} ${ownerOptions.basisHead}`, 'prepare', 'commit', ''].join('\n')
+          : ownerOptions ? ['start', 'option no-deref',
           bare ? `verify ${bareFenceRef(record.id)} ${candidate}` : `verify ${ownerOptions.basisRef} ${ownerOptions.basisHead}`,
           'option no-deref', bare ? `update ${ownerOptions.targetRef} ${candidate} ${ownerOptions.basisHead}` : `create ${ownerOptions.targetRef} ${candidate}`,
           'prepare', 'commit', ''].join('\n') : undefined;
