@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { promises as fs, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { digest } from '../src/core/util.js';
 import { openInstallation } from '../src/standalone/config.js';
 import { factFor } from '../src/standalone/protocol.js';
 import { until } from './helpers.js';
@@ -75,7 +76,7 @@ test('standalone host and local node verify work, cancel safely, and recover acr
   const hash = createHash('sha256').update(bytes).digest('hex');
   assert.equal(initial.receipt.sha256, hash); assert.match(work(first).summary, new RegExp(hash));
   const [artifact] = store.list('artifacts'); assert.deepEqual(await fs.readFile(artifact.blob), bytes);
-  assert.ok(path.relative(dataDir, work(first).workspace.path).startsWith('workspaces' + path.sep));
+  assert.ok(path.relative(await fs.realpath(dataDir), await fs.realpath(work(first).workspace.path)).startsWith('workspaces' + path.sep));
   const attempt = store.require('attempts', initial.id);
   assert.equal(factFor(context, { ...attempt, contextKey: 'wrong' }).status, 'unknown');
   assert.equal(factFor(context, { ...attempt, nodeJobKey: 'wrong' }).status, 'unknown');
@@ -212,4 +213,61 @@ test('init recovers only its own interrupted database and token on a long projec
   await fs.writeFile(db, unrelated);
   assert.notEqual(init().status, 0);
   assert.deepEqual(await fs.readFile(db), unrelated);
+});
+
+test('equivalent directory spellings retain the same standalone identity and fixed input', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'acms-standalone-paths-')));
+  t.after(async () => {
+    assert.equal(path.dirname(root), await fs.realpath(os.tmpdir()));
+    assert.ok(path.basename(root).startsWith('acms-standalone-paths-'));
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  const projectRoot = path.join(root, 'project'), dataDir = path.join(root, 'data');
+  await fs.mkdir(projectRoot);
+  let alias;
+  if (process.platform === 'win32') {
+    const probe = spawnSync('cmd.exe', ['/d', '/c', 'for %I in (.) do @echo %~sI'], { cwd: root, encoding: 'utf8', windowsHide: true });
+    assert.equal(probe.status, 0, probe.stderr);
+    const short = probe.stdout.trim();
+    // Some Windows volumes disable 8.3 name creation. The old resolver preserved casing there as well.
+    alias = /~\d/.test(short) ? short : root.toUpperCase();
+  } else {
+    alias = path.join(root, 'alias');
+    await fs.symlink(root, alias);
+  }
+  const config = path.join(root, 'config.json');
+  const settings = { dataDir: path.join(alias, 'data'), projectRoot: path.join(alias, 'project'), inputFile: 'input.bin' };
+  const write = value => fs.writeFile(config, JSON.stringify(value));
+  await write({ ...settings, projectRoot, dataDir: path.join(alias, 'project', 'unexpected') });
+  assert.throws(() => openInstallation(config, true), /separate project and private data/);
+  await assert.rejects(fs.access(path.join(projectRoot, 'unexpected')), { code: 'ENOENT' });
+  await write(settings);
+  const created = openInstallation(config, true);
+  const { installation } = created;
+  const saved = { ...created.config, projectRoot: realpathSync(settings.projectRoot), dataDir: realpathSync(settings.dataDir) };
+  try {
+    const project = created.store.require('projects', installation.projectId);
+    assert.equal(project.repoRoot, projectRoot);
+    assert.equal(created.config.dataDir, dataDir);
+    if (process.platform === 'win32') {
+      // Previous releases persisted these exact spellings in the project, config hash, and credential path.
+      assert.notEqual(saved.dataDir, dataDir);
+      created.store.transaction(() => {
+        created.store.put('projects', { ...project, repoRoot: saved.projectRoot }, project.revision);
+        created.store.put('standaloneConfig', { ...installation, configHash: digest(saved),
+          tokenFile: path.join(saved.dataDir, path.relative(dataDir, installation.tokenFile)) }, installation.revision);
+      });
+    }
+  } finally { created.store.close(); }
+  for (const paths of [settings, { ...settings, projectRoot, dataDir }]) {
+    await write(paths);
+    const opened = openInstallation(config);
+    try {
+      assert.deepEqual(opened.config, saved);
+      assert.equal(opened.installation.credentialId, installation.credentialId);
+      assert.equal(await fs.realpath(opened.installation.tokenFile), installation.tokenFile);
+    } finally { opened.store.close(); }
+  }
+  await write({ ...settings, inputFile: 'different.bin' });
+  assert.throws(() => openInstallation(config), /Config does not match/);
 });

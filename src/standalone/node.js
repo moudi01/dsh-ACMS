@@ -11,7 +11,10 @@ async function hashInput(context, job, check) {
   const { config, store } = context;
   const workspace = path.join(config.dataDir, 'workspaces', job.contract.taskId);
   const file = path.join(workspace, config.inputFile);
-  if (path.relative(config.dataDir, await fs.realpath(file)) !== path.relative(config.dataDir, file)) {
+  const canonicalRoot = await fs.realpath(config.dataDir);
+  const expected = path.join(canonicalRoot, 'workspaces', job.contract.taskId, config.inputFile);
+  if (path.relative(expected, await fs.realpath(file)) !== '' ||
+      !(await fs.lstat(path.dirname(workspace))).isDirectory() || !(await fs.lstat(workspace)).isDirectory()) {
     throw new Error('Input must be an ordinary workspace file.');
   }
   const info = await fs.lstat(file);
