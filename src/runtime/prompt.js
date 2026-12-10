@@ -138,13 +138,15 @@ export function prepareTaskPrompt(company, task, attempt, options = {}) {
   // fields and instruction changes invalidate every existing baseline by default.
   const { attemptId, previousFeedback, userAnswer, changeNotifications, ownerConversation, collaboration: materials, ...fixed } = contract;
   const { revision, handoff, ...materialRules } = materials;
+  const additional = prepared.receipt?.materials;
   const evidence = { revision, index: materials.index, indexSha256: collaboration.files?.['context.json'],
-    notes: materials.notes, notesSha256: collaboration.files?.['shared.md'], history: handoff.history };
+    notes: materials.notes, notesSha256: collaboration.files?.['shared.md'], history: handoff.history,
+    ...(additional ? { additionalMaterials: { path: additional.path, sha256: additional.sha256 } } : {}) };
   if (!evidence.indexSha256 || !evidence.notesSha256) return prepared;
   const policy = company.policy(), project = company.store.require('projects', task.projectId);
   return { ...prepared, continuation: { contextBudget: prepared.receipt, fingerprint: digest([instructions, fixed, materialRules, task.projectId, task.generation,
     task.requirements, agent.revision, policy.allowedProjectRoots, policy.maxArtifactBytes, project.repoRoot,
-    project.mode, project.preparation, project.checks, evidence.notesSha256]), ownerConversation,
+    project.mode, project.preparation, project.checks, evidence.notesSha256, additional?.sha256 ?? null]), ownerConversation,
     state: { attemptId, taskId: task.id, goalId: goal.id, goalContractVersion: contract.goal.contractVersion,
       previousFeedback, userAnswer, changeNotifications, evidence } } };
 }
