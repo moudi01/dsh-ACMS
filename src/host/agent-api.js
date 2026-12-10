@@ -1,3 +1,4 @@
+import { handleMemberPortal } from './member-portal.js';
 import { acceptBridgeEvent } from './event-bridge.js';
 import { recordEventFailure } from '../core/event-bridge.js';
 import { contractVersion, deliveryGeneration, taskContractVersion } from '../core/goal-contract.js';
@@ -548,6 +549,7 @@ async function handleRequest(runtime, state, request, response) {
   try {
     assert(!state.closing, "SHUTTING_DOWN", "ACMS agent API is shutting down");
     assert(isLoopback(request.socket.remoteAddress), "FORBIDDEN", "The agent API only accepts loopback clients");
+    if (request.url?.startsWith('/members/')) return await handleMemberPortal(runtime, request, response, readRawBody);
     const outcome = await dispatch(runtime, state, request, context);
     sendSuccess(state, response, outcome?.requestId ?? context.requestId, outcome ?? { value: {} });
   } catch (error) {
@@ -566,6 +568,7 @@ export function createAgentApi(runtime, options = {}) {
   const dataDir = options.dataDir ?? runtime.dataDir ?? null;
   const discoveryFile = options.discoveryFile ?? (dataDir ? path.join(dataDir, "agent-api.json") : null);
   const state = { instanceId: options.instanceId ?? randomUUID(), startedAt: now(), baseUrl: null, port: 0, closing: false, closed: false };
+  runtime.memberUrl = () => state.port && !state.closing ? 'http://127.0.0.1:' + state.port + '/members/' : null;
   const server = http.createServer((request, response) => { handleRequest(runtime, state, request, response); });
   server.keepAliveTimeout = 5000;
   async function start() {

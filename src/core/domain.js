@@ -1,4 +1,5 @@
 import { attachmentBytes, assertAttachmentSet, mergeAttachments, saveOwnerAttachments, taskAttachmentRefs } from './owner-attachments.js';
+import { projectActor, authorizeMemberCommand } from './project-members.js';
 import { pendingDeliveryApproval } from './panel-dashboard.js';
 import { saveEventRule, saveEventSubscription } from './event-bridge.js';
 import { assert, id, now, text, integer, clone, OWNER, SYSTEM, TERMINAL, digest, packageName } from './util.js';
@@ -64,8 +65,9 @@ export class Company {
     return actor.grants ? current.filter(g => actor.grants.includes(g)) : current;
   }
   authorize(actor, command, args) {
-    assert(actor && ["owner", "agent", "system", "user-agent"].includes(actor.kind), "UNAUTHORIZED", "A trusted caller identity is required");
+    assert(actor && ["owner", "agent", "system", "user-agent", "member"].includes(actor.kind), "UNAUTHORIZED", "A trusted caller identity is required");
     if (actor.kind === "owner" || actor.kind === "system") return;
+    if (projectActor(actor)) return authorizeMemberCommand(this, actor, command, args);
     if (actor.kind === "user-agent") return authorizeUserAgent(this, actor, command, args);
     const agent = this.store.require('agents', actor.id);
     assert(agent.status === 'available' && this.effectiveGrants(actor).includes(command), 'FORBIDDEN', `Agent is not allowed to ${command}`);
@@ -80,8 +82,8 @@ export class Company {
     }
   }
   command(actor, requestId, name, args = {}, options = {}) {
-    assert(actor && ["owner", "agent", "system", "user-agent"].includes(actor.kind), "UNAUTHORIZED", "A trusted caller identity is required");
-    const external = actor.kind === "user-agent";
+    assert(actor && ["owner", "agent", "system", "user-agent", "member"].includes(actor.kind), "UNAUTHORIZED", "A trusted caller identity is required");
+    const external = actor.kind === "user-agent" || actor.kind === "member";
     const extra = external ? { precheck: () => this.authorize(actor, name, args) } : {};
     if (options.meta === true) extra.meta = true;
     // A credential token is returned exactly once; only the redacted view is persisted for replay.
@@ -304,7 +306,7 @@ export class Company {
     }, SYSTEM);
     return this.store.put('goals', { ...goal, contractChange: { ...goal.contractChange, coordinationTaskId: task.id } });
   }
-  createGoal(args, actor) { this.owner(actor); return this.createGoalRecord(args, actor); }
+  createGoal(args, actor) { if (projectActor(actor)) authorizeMemberCommand(this, actor, 'goal.create', args); else this.owner(actor); return this.createGoalRecord(args, actor); }
   createGoalRecord(args, actor, options = {}) {
     const project = this.store.require('projects', args.projectId);
     assert(project.status !== 'deleted', 'ENTITY_DELETED', '请先恢复项目');
@@ -821,7 +823,8 @@ export class Company {
     return { saved, event };
   }
   answer(args, actor) {
-    if (actor.kind === "user-agent") assertUserAgentAnswer(this, args, actor); else this.owner(actor);
+    if (projectActor(actor)) authorizeMemberCommand(this, actor, 'interaction.answer', args);
+    else if (actor.kind === "user-agent") assertUserAgentAnswer(this, args, actor); else this.owner(actor);
     const interaction = this.store.require("interactions", args.id); assert(interaction.status === "pending", "ALREADY_ANSWERED", "Interaction already answered");
     const task = this.store.require('tasks', interaction.taskId);
     assert(['blocked', 'paused'].includes(task.status) && !task.stopRequested && (interaction.taskGeneration ?? task.generation) === task.generation, 'INTERACTION_STALE', '此问题已失效，不能通过历史回复重新启动任务');

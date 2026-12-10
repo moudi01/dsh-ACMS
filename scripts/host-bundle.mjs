@@ -40,8 +40,11 @@ export async function buildHost({ root, outDir = path.join(root, 'dist'), entryP
     buildResource(root, 'archive-worker', 'src/runtime/delivery-archive-worker.js'),
     buildResource(root, 'bare-transaction-hook', 'src/runtime/bare-transaction-hook.js'),
   ]);
+  const memberAssets = {};
+  for (const filename of ['member-portal.html','member-client.js','member-style.css'])
+    memberAssets['./' + filename] = await fs.readFile(path.join(root, 'src/host', filename), 'utf8');
   const bundle = await build({ absWorkingDir: root, entryPoints: [path.resolve(root, entryPoint)], platform: 'node', format: 'esm', bundle: true,
-    packages: 'external', write: false, target: 'node24', define: { __ACMS_OWNED_JOB_RESOURCE__: JSON.stringify(`./${resource}`),
+    packages: 'external', write: false, target: 'node24', define: { __ACMS_MEMBER_ASSETS__: JSON.stringify(memberAssets), __ACMS_OWNED_JOB_RESOURCE__: JSON.stringify(`./${resource}`),
       __ACMS_ARCHIVE_WORKER_RESOURCE__: JSON.stringify(`./${archiveWorker.name}`),
       __ACMS_BARE_TRANSACTION_HOOK_RESOURCE__: JSON.stringify(`./${bareTransactionHook.name}`) } });
   const bytes = bundle.outputFiles[0].contents;

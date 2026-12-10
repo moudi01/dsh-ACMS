@@ -45,7 +45,7 @@ export function candidateMergeMatches(company, goal, request, allowDraining = fa
 
 export function approvedDelivery(company, goal, request) {
   const approval = company.store.get('deliveryApprovals', request.id);
-  return approval?.action === 'approve' && approval.goalId === goal.id && approval.by?.kind === 'owner' &&
+  return approval?.action === 'approve' && approval.goalId === goal.id && ['owner', 'member'].includes(approval.by?.kind) &&
     !!approval.subject && digest(approval.subject) === approval.fingerprint &&
     approval.fingerprint === deliveryApprovalFingerprint(request) && approval.fingerprint === request.approvalFingerprint &&
     request.confirmedBy === approval.by.id && request.confirmedAt === approval.at;
@@ -74,7 +74,8 @@ export function verifyCandidateConfirmation(company, args) {
 }
 
 export function decideCandidateMerge(company, args, actor, decision) {
-  company.owner(actor);
+  if (actor.kind === 'member') company.authorize(actor, 'goal.candidate_merge.' + decision, args);
+  else company.owner(actor);
   const goal = company.store.require('goals', args.id);
   if (requiresDeliveryApproval(goal) && ['approve', 'reject', 'revise', 'confirm'].includes(decision)) {
     assert(decision !== 'confirm', 'DELIVERY_APPROVAL_REQUIRED', '此目标需要所有者对预览版本填写理由并批准交付。');
@@ -106,7 +107,7 @@ export function decideCandidateMerge(company, args, actor, decision) {
 }
 
 function decideDeliveryApproval(company, goal, args, actor, action) {
-  assert(actor.kind === 'owner', 'OWNER_REQUIRED', '只有所有者可以批准、拒绝或退回交付。');
+  assert(['owner','member'].includes(actor.kind), 'OWNER_REQUIRED', '此交付需要人类审批。');
   const { store } = company;
   const reason = text(args.reason, '交付审批理由', 1000);
   const previous = typeof args.previewId === 'string' && store.get('deliveryApprovals', args.previewId);
@@ -134,7 +135,7 @@ function decideDeliveryApproval(company, goal, args, actor, action) {
     : { ...request, status: returned ? 'returned' : 'rejected', reason };
   store.put('deliveryApprovals', approval);
   store.event('goal.delivery_approval.decided', goal.id, { ...subject, fingerprint: approval.fingerprint,
-    decision: { kind: 'owner-decision', action, by: actor.id, reason, at } }, actor, { goalId: goal.id });
+    decision: { kind: actor.kind === 'member' ? 'member-decision' : 'owner-decision', action, by: actor.id, reason, at } }, actor, { goalId: goal.id });
   return recordDecision(company, nextGoal, next, actor, action === 'approve' ? 'confirmed' : next.status);
 }
 

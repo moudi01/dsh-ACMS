@@ -182,6 +182,7 @@ function actorOf(event, context) {
   const kind = event.actor?.kind ?? 'system';
   const actorId = event.actor?.id ?? 'system';
   if (kind === 'owner') return { kind, id: actorId, label: '所有者' };
+  if (kind === 'member') return { kind, id: actorId, label: '项目成员 · ' + actorId };
   if (kind === 'user-agent') {
     const behalf = event.onBehalfOf;
     const who = behalf?.kind === 'owner' ? '所有者' : behalf?.id ?? behalf?.kind ?? null;
@@ -344,7 +345,7 @@ export function describeActivity(event, context = activityContext()) {
     case 'plan.approval.decided': {
       const decision = event.data?.decision;
       const label = { approve: '批准了', reject: '拒绝了', revise: '退回了' }[decision?.action] ?? '处理了';
-      action = `所有者${label}目标「${goalTitle}」的计划`;
+      action = `${event.actor?.kind === 'member' ? '项目成员' : '所有者'}${label}目标「${goalTitle}」的计划`;
       reason = shortReason(decision?.reason);
       break;
     }
@@ -352,7 +353,7 @@ export function describeActivity(event, context = activityContext()) {
     case 'goal.delivery_approval.decided': {
       const decision = event.data?.decision;
       const label = { approve: '批准了', reject: '拒绝了', revise: '退回了' }[decision?.action] ?? '处理了';
-      action = `所有者${label}目标「${goalTitle}」的交付`; reason = shortReason(decision?.reason);
+      action = `${event.actor?.kind === 'member' ? '项目成员' : '所有者'}${label}目标「${goalTitle}」的交付`; reason = shortReason(decision?.reason);
       break;
     }
     case 'management.batch.committed': action = `负责人提交了 ${event.data?.actionCount ?? '?'} 项管理动作`; break;

@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { api } from './api.js';
 
 const types = { blocked: '持续阻塞', failure: '失败', rework: '反复返工', cleanup: '清理待核对' };
-const actors = { owner: '所有者', agent: '智能体', 'user-agent': '外部智能体', system: '调度器', unknown: '未记录' };
+const actors = { owner: '所有者', member: '项目成员', agent: '智能体', 'user-agent': '外部智能体', system: '调度器', unknown: '未记录' };
 const actions = { opened: '首次记录', updated: '证据更新', resolved: '已解除' };
 const displayTime = value => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '时间未记录';
 

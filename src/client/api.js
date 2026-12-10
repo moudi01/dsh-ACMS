@@ -7,6 +7,8 @@ async function request(route, options = {}) {
   return value;
 }
 export const api = {
+  members: () => request('members'),
+  manageMember: input => request('members',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(input)}),
   exceptions: (params, signal) => request('exceptions?' + new URLSearchParams(params), { signal }),
   exceptionThreshold: (blockedMinutes, revision) => request('exceptions', { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ blockedMinutes, revision }) }),

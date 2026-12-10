@@ -494,7 +494,7 @@ const planLabels = { pending: '等待批准', approved: '已批准', rejected: '
 
 function PlanDecisionHistory({ plan }) {
   return <>{[plan.ownerDecision, plan.revisionRequest].filter(Boolean).map(decision => <div key={decision.action}>
-    <p><b>{decision.action === 'approve' ? '批准派工' : decision.action === 'reject' ? '拒绝' : '退回重新规划'}</b> · {new Date(decision.at).toLocaleString('zh-CN')}</p>
+    <p><b>{decision.action === 'approve' ? '批准派工' : decision.action === 'reject' ? '拒绝' : '退回重新规划'}</b> · {new Date(decision.at).toLocaleString('zh-CN')} · {decision.kind === 'member-decision' ? '成员 ' + decision.by : '所有者'}</p>
     <p className="acms-preserve">{decision.reason}</p>
   </div>)}{plan.supersededReason && <p>{plan.supersededReason}</p>}</>;
 }
