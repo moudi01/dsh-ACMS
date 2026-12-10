@@ -3,9 +3,9 @@ import { assert, clone } from "./util.js";
 
 export const TOKEN_MARKER = "acms_ag_";
 export const GOAL_CONTROL_COMMANDS = ["goal.pause", "goal.resume", "goal.cancel"];
-export const EXTERNAL_COMMANDS = ["goal.submit", "status.read", "events.read", "interaction.answer", "task.pause", "task.resume", "project.create", ...GOAL_CONTROL_COMMANDS];
+export const EXTERNAL_COMMANDS = ["event.submit", "goal.submit", "status.read", "events.read", "interaction.answer", "task.pause", "task.resume", "project.create", ...GOAL_CONTROL_COMMANDS];
 export const READ_COMMANDS = ["status.read", "events.read"];
-export const WRITE_COMMANDS = ["goal.submit", "interaction.answer", "task.pause", "task.resume", "project.create", ...GOAL_CONTROL_COMMANDS];
+export const WRITE_COMMANDS = ["event.submit", "goal.submit", "interaction.answer", "task.pause", "task.resume", "project.create", ...GOAL_CONTROL_COMMANDS];
 export const DEFAULT_COMMANDS = ["goal.submit", "status.read", "events.read", "interaction.answer"];
 export const GOVERNED_COMMANDS = ["task.pause", "task.resume", "project.create"];
 

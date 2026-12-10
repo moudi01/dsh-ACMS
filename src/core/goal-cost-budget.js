@@ -114,7 +114,7 @@ export function markGoalCostCleanup(store, attemptId) {
   store.put('goalCostAttempts', { ...row, status: 'awaiting-receipt', cleanupConfirmedAt: now() });
   store.put('goalCostBudgets', { ...budget, awaitingReceiptAttempts: budget.awaitingReceiptAttempts + 1,
     ...(row.kind === 'best-effort' ? { bestEffortAttempt: { ...budget.bestEffortAttempt, status: 'awaiting-receipt' } } : {}) });
-  store.event('goal.cost_budget.awaiting_receipt', row.goalId, { attemptId }, SYSTEM);
+  store.event('goal.cost_budget.awaiting_receipt', row.goalId, { attemptId, requiresOwner: row.kind === 'best-effort' }, SYSTEM);
 }
 
 export function settleGoalCost(store, attemptId, fact, source = 'executor') {

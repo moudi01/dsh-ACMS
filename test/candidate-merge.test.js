@@ -369,6 +369,9 @@ test('required delivery approval audits the exact new branch and survives restar
   const decision = reminderFor(f.company, completed, category => category === 'decisions');
   assert.deepEqual(decision.target, { goalId: s.goal.id });
   assert.equal(decision.key, reminderFor(f.company, { ...completed, type: 'goal.delivery_approval.required' }, () => true).key);
+  const decisionEvents = f.store.db.prepare("SELECT body FROM events WHERE goal_id=? AND type='goal.delivery_approval.required'").all(s.goal.id);
+  assert.equal(decisionEvents.length, 1);
+  assert.equal(JSON.parse(decisionEvents[0].body).deliveryHash, f.store.require('goals', s.goal.id).completedDeliveryHash);
   assert.equal(await git(f.source, 'rev-parse', 'HEAD'), base);
   const rejected = await success(await preview());
   assert.equal(rejected.selection.reviewId, null);
