@@ -627,7 +627,8 @@ export class Company {
     const reconciling = task.status === 'reconciling' || pending.some(a => a.status === 'reconciling' || a.cleanupUncertain);
     const cancellation = target === 'cancelled' ? { cancelledAt: now(), cancelledBy: actor?.kind === 'owner' ? 'owner' : actor?.id ?? 'system', cancelReason: typeof args.reason === 'string' ? args.reason : null } : {};
     const saved = this.store.put('tasks', { ...task, status: active ? (reconciling ? 'reconciling' : 'stopping') : target, resumeStatus: task.status,
-      stopRequested: active ? target : null, recoveryRequested: active, goalPauseId, ...cancellation }, args.expectedRevision);
+      stopRequested: active ? target : null, recoveryRequested: active, goalPauseId, ...cancellation,
+      ...(target === 'cancelled' && approvalPlanner && task.blocker?.awaitingPlanningBill ? { blocker: null } : {}) }, args.expectedRevision);
     if (target === 'cancelled') discardDeferredResult(this.store, task.activeAttemptId);
     if (target === 'cancelled') this.invalidateInteractions(task.id, '任务已取消');
     if (target === 'cancelled' && approvalPlanner) supersedePendingPlan(this.store, task, actor, '所属目标已取消');

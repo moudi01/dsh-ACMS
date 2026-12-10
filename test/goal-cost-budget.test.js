@@ -522,6 +522,43 @@ for (const scenario of ['automatic', 'owner-gate', 'price-changed', 'bill-too-hi
   });
 }
 
+for (const action of ['reject', 'revise', 'cancel']) {
+  test('owner ' + action + ' withdraws an automatic plan release without releasing the planning bill', async t => {
+    const f = await fixture(t, input => input.task.kind === 'plan' ? budgetedProposal() : defaultSimulation(input));
+    const target = goal(f, '0.000080', { plan: true, bestEffortEstimateUsd: '0.000006' });
+    const priced = fixedCostAdapter(f, { quoteFor: () => null, amountFor: () => null });
+    priced.adapter.bestEffortCost = { ...priced.adapter.taskCost, id: 'fixture-unbounded' };
+    f.engine.adapter = priced.adapter;
+    await f.start();
+    const plan = await proposalFor(f, target);
+    const root = () => f.store.require('tasks', plan.taskId);
+    assert.equal(root().blocker.awaitingPlanningBill, plan.attemptId);
+    if (action === 'cancel') await scopedCommand(f, 'goal.cancel', { id: target.id }, 'cancel-before-planning-receipt');
+    else await scopedCommand(f, 'plan.approval.decide', planDecision(plan, action, 'Change proposed scope'), action + '-before-receipt');
+    if (action === 'revise') f.command('goal.pause', { id: target.id, afterCurrent: true });
+    const status = { reject: 'rejected', revise: 'returned', cancel: 'superseded' }[action];
+    assert.equal(f.store.require('plans', plan.id).approvalStatus, status);
+    assert.equal(root().blocker?.awaitingPlanningBill, undefined);
+    if (action === 'reject') assert.equal(root().blocker.planId, plan.id);
+    assert.equal(budget(f.store, target.id).reservedMicros, '80');
+    const row = f.store.require('goalCostAttempts', plan.attemptId);
+    priced.save('cost-', row.id, receipt(row, '2'));
+    f.engine.nextCostReceiptCheck = 0;
+    f.engine.kick();
+    await until(() => f.store.require('goalCostAttempts', row.id).status === 'settled');
+    assert.deepEqual(f.store.settledPlanningBills(), []);
+    assert.equal(budget(f.store, target.id).reservedMicros, '0');
+    assert.equal(budget(f.store, target.id).settledMicros, '2');
+    assert.equal(f.store.require('plans', plan.id).approvalStatus, status);
+    assert.deepEqual(priced.calls, [plan.taskId]);
+    assert.equal(f.store.tasksForGoal(target.id).filter(task => task.kind === 'work').length, 0);
+    if (action === 'reject') {
+      const revised = await scopedCommand(f, 'plan.approval.decide', planDecision(plan, 'revise', 'Replan the rejected scope'), 'revise-after-reject');
+      assert.equal(revised.revisionRequest.action, 'revise');
+    }
+  });
+}
+
 test('a trusted plan estimate covers optional best-effort work and its late receipt survives restart', async t => {
   const f = await fixture(t, input => input.task.kind === 'plan' ? budgetedProposal() : defaultSimulation(input));
   const target = goal(f, '0.000080', { plan: true, bestEffortEstimateUsd: '0.000006' });

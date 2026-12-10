@@ -248,7 +248,11 @@ export function decidePlanApproval(company, args, actor, executor) {
     const revised = restartForChange(company, task, { direct: true });
     store.put('tasks', { ...revised, status: 'ready', activeAttemptId: null, blocker: null, feedback: reason, summary: '' });
     fields = reopening ? { revisionRequest: decision } : { approvalStatus: 'returned', ownerDecision: decision };
-  } else fields = { approvalStatus: 'rejected', ownerDecision: decision };
+  } else {
+    if (task.blocker.awaitingPlanningBill) store.put('tasks', { ...task,
+      blocker: { kind: 'plan-approval', planId: plan.id, reason: '所有者已拒绝此计划，可退回重新规划。' } });
+    fields = { approvalStatus: 'rejected', ownerDecision: decision };
+  }
   const saved = store.put('plans', { ...plan, ...fields });
   company.refreshGoal(goal.id, actor);
   store.event('plan.approval.decided', task.id, { planId: plan.id, decision }, actor, { goalId: goal.id });

@@ -530,7 +530,9 @@ function PlanProposal({ goal, task, plan, data, act, busy }) {
   const budget = goal.costBudget, cost = plan.costPlan;
   const budgetReason = !goal.planApproval.costPlanning ? '' : !cost?.estimate ? '先退回提案并补齐可信估算。' :
     budget.breach || BigInt(budget.availableMicros) < BigInt(cost.selectedMicros) ? '当前余额不足以批准此计划版本。' : '';
-  const badge = plan.costRelease?.kind === 'automatic' ? '已按金额核验派工' : task.blocker?.awaitingPlanningBill ? '等待规划费用结算' :
+  const pendingBlocker = plan.approvalStatus === 'pending' && task.blocker?.planId === plan.id ? task.blocker : null;
+  const badge = plan.costRelease?.kind === 'automatic' ? '已按金额核验派工' :
+    pendingBlocker?.awaitingPlanningBill && pendingBlocker.awaitingPlanningBill === plan.attemptId ? '等待规划费用结算' :
     goal.planApproval.costPlanning && plan.approvalStatus === 'pending' && cost?.status !== 'fits' ? '等待预算决定' : planLabels[plan.approvalStatus];
   const canDecide = ['pending', 'rejected'].includes(plan.approvalStatus) && !['cancelled', 'archived', 'deleted', 'succeeded'].includes(goal.status);
   const decide = async (action, message) => {
@@ -550,7 +552,7 @@ function PlanProposal({ goal, task, plan, data, act, busy }) {
       <dt>取舍与依据</dt><dd className="acms-preserve">{plan.rationale || plan.summary}</dd>
     </dl>
     <PlanCostDetails goal={goal} plan={plan} />
-    {plan.approvalStatus === 'pending' && cost?.planningEstimateMicros && task.blocker?.reason && <p>{task.blocker.reason}</p>}
+    {cost?.planningEstimateMicros && pendingBlocker?.reason && <p>{pendingBlocker.reason}</p>}
     <details open={plan.approvalStatus === 'pending'}><summary>拟派发任务（{plan.proposalTasks.length}）</summary>
       {plan.proposalTasks.map(node => {
         const intent = cost?.intent.nodes.find(item => item.key === node.key);
