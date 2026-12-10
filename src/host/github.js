@@ -214,6 +214,9 @@ export class GithubIntegration {
           else if (failure && previous?.episode) failure.episode = previous.episode;
           if (digest(previous ?? null) !== digest(failure)) {
             this.store.put('goals', { ...current, githubFailure: failure });
+            if (previous && !continuing) this.store.event('goal.github.check_cleared', current.id, {
+              number: previous.number, head: previous.head, version: previous.version, episode: previous.episode ?? null,
+            }, OWNER);
             if (failure && !continuing) this.store.event('goal.github.check_failed', current.id, {
               number: failure.number, head: failure.head, version: failure.version, episode: failure.episode,
             }, OWNER);

@@ -9,6 +9,7 @@ import { CHECKPOINT_INDEXES } from "./goal-checkpoint-rows.js";
 import { LIVE_ATTEMPT_STATUSES } from "./entity-actions.js";
 import { PANEL_EVIDENCE_INDEXES } from "./panel-evidence.js";
 import { DASHBOARD_INDEXES } from "./panel-dashboard.js";
+import { bindBlockSources, installExceptionBlocks, rememberBlockEdges, rememberBoundaries } from "./exception-blocks.js";
 
 export const SCHEMA_VERSION = "2";
 const attemptUsageFields = { task: "$.taskId", goal: "$.goalId" };
@@ -73,6 +74,7 @@ export class Store {
     this.db.exec("CREATE INDEX IF NOT EXISTS events_goal_seq ON events(goal_id, seq)");
     this.db.exec("CREATE INDEX IF NOT EXISTS events_entity_at ON events(entity_id, at)");
     if (version && version.value === "1") this.migrateEvents();
+    installExceptionBlocks(this.db);
     this.db.prepare("INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run("schema", SCHEMA_VERSION);
   }
 
@@ -99,10 +101,11 @@ export class Store {
     } catch (error) {
       throw asBusyError(error) ?? error;
     }
-    this.inTransaction = true; this.pending = [];
+    this.inTransaction = true; this.pending = []; this.blockEdges = [];
     let result, events;
     try {
       result = fn(); assert(!result?.then, "ASYNC_TRANSACTION", "No async work is allowed inside a transaction");
+      if (this.blockEdges.length) bindBlockSources(this);
       try {
         this.db.exec("COMMIT");
       } catch (error) {
@@ -114,7 +117,7 @@ export class Store {
       try { this.db.exec("ROLLBACK"); } catch { }
       throw e;
     }
-    finally { this.inTransaction = false; this.pending = []; }
+    finally { this.inTransaction = false; this.pending = []; this.blockEdges = []; }
     for (const event of events) this.events.emit("event", event);
     return result;
   }
@@ -293,12 +296,15 @@ export class Store {
     if (expectedRevision !== undefined) assert((old?.revision ?? 0) === expectedRevision, "CONFLICT", "This record changed; refresh and retry", { collection, id: entity.id });
     const saved = { ...entity, revision: (old?.revision ?? 0) + 1, createdAt: old?.createdAt ?? entity.createdAt ?? now(), updatedAt: now() };
     this.db.prepare("INSERT INTO entities VALUES (?,?,?,?) ON CONFLICT(collection,id) DO UPDATE SET revision=excluded.revision,body=excluded.body").run(collection, saved.id, saved.revision, JSON.stringify(saved));
+    if (collection === 'tasks') rememberBlockEdges(this,old,saved);
+    if (['goals','tasks','attempts','integrations'].includes(collection)) rememberBoundaries(this,collection,old,saved);
     return saved;
   }
   remove(collection, entityId, expectedRevision) {
     const old = this.require(collection, entityId);
     if (expectedRevision !== undefined) assert(old.revision === expectedRevision, "CONFLICT", "The record changed; refresh and retry");
     this.db.prepare("DELETE FROM entities WHERE collection=? AND id=?").run(collection, entityId);
+    if (collection === 'tasks') rememberBlockEdges(this,old,null);
   }
   touch(collection, entityId, patch) {
     const row = this.db.prepare("SELECT body FROM entities WHERE collection=? AND id=?").get(collection, entityId);
