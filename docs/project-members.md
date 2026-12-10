@@ -14,6 +14,16 @@
 
 成员网页由部署的独立回环监听器提供，地址写作 `http://127.0.0.1:端口/members/`。当前端口从所有者页面或此实例数据目录的 `agent-api.json` 的 `baseUrl` 可查。宿主重启后查看新地址。设备分开时可通过已有 SSH 配置仅转发这个回环端口，例如 `ssh -N -L 17656:127.0.0.1:成员端口 user@host`，然后在成员设备访问 `http://127.0.0.1:17656/members/`。部署者保管所有者面板、服务账户及数据目录。这个示例需要既有的 SSH 服务和独立的受限转发权限。
 
+## 独立宿主的本机管理
+
+使用独立宿主配置的本机管理者可运行 `node scripts/acms-standalone.mjs members --config /绝对路径/config.json` 查看成员编号、授权与记录版本。带上 `--input /绝对路径/request.json` 可管理成员。例如在私有配置目录创建以下管理请求文件。
+
+```json
+{"action":"invite","name":"样本成员","requestId":"invite-sample-001","grants":[{"projectId":"<初始化给出的项目编号>","permissions":["view","operate"]}]}
+```
+
+创建或重新邀请时，标准输出的一次性 `invite` 由本机管理者私下保存和交付。更新现有授权时使用 `action: update`、`memberId`、当前 `revision`、完整 `grants` 和新的 `requestId`。移除和重置使用 `remove` 或 `reinvite`，带相同成员及版本字段。成员通过同一独立工作台登录。该宿主在注册项目中创建目标时固定使用安装时的 SHA-256 文件核验模板。节点执行范围和操作系统账户要求见[独立宿主与文件核验节点](standalone.md)。
+
 ## 成员 API
 
 网页与脚本共用成员监听器的 `/members/api`。POST 发送 JSON。凭证只放在登录请求体或 `Authorization: Bearer …` 请求头，不放入 URL。

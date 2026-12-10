@@ -20,10 +20,10 @@ function scopedArtifact(store,actor,artifactId) {
   requireProjectPermission(store,actor,goal.projectId,'view');
   return artifact;
 }
-function memberView(company,actor,projectId) {
+function memberView(company,authenticate,projectId) {
   const store=company.store;
   return store.readSnapshot(()=>{
-    const projects=currentGrants(store,actor);
+    const actor=authenticate(),projects=currentGrants(store,actor);
     const result={actor,projects,delegations:listDelegateIds(store,actor)};
     if(!projectId) return result;
     requireProjectPermission(store,actor,projectId,'view');
@@ -55,9 +55,9 @@ async function memberWrite(runtime,token,input) {
   if(['accept','login'].includes(input.action)) return signInMember(store,input.action,input.key);
   const authenticate=()=>authenticateMember(store,token);
   const actor=authenticate();
-  if(input.action==='logout') {endMemberSession(store,token); return {signedOut:true};}
-  if(input.action==='delegate' || input.action==='revokeDelegate') return manageDelegate(store,actor,
-    {...input,action:input.action==='delegate'?'issue':'revoke'});
+  if(input.action==='logout') {store.transaction(()=>endMemberSession(store,token)); return {signedOut:true};}
+  if(input.action==='delegate' || input.action==='revokeDelegate') return store.transaction(()=>manageDelegate(store,authenticate(),
+    {...input,action:input.action==='delegate'?'issue':'revoke'}));
   if(input.action==='preview') {
     const authorize=()=>{
       const identity=authenticate();
@@ -74,9 +74,11 @@ async function memberWrite(runtime,token,input) {
   company.authorize(actor,input.name,args);
   if(input.name==='goal.candidate_merge.approve' && !hasRecordedDeliveryApproval(company,args)) {
     await checkCandidateMergeConfirmation(company,workspaces,args);
-    authenticate();
   }
-  const result=company.command(actor,'member:'+digest([actor.id,input.requestId]),input.name,args,{planCostSource:engine.adapter?.taskCost});
+  // The standalone owner can revoke a session from another process during Git I/O.
+  // Re-read the session and project permissions in the same transaction as the action or replay.
+  const result=store.transaction(()=>company.command(authenticate(),'member:'+digest([actor.id,input.requestId]),input.name,args,{
+    planCostSource:engine.adapter?.taskCost,memberGoalTemplate:input.name==='goal.create' ? runtime.memberGoalTemplate?.(args.projectId) : undefined}));
   engine.kick();
   return {id:result.id};
 }
@@ -102,12 +104,12 @@ export async function handleMemberPortal(runtime,request,response,readBody) {
   const {company}=runtime,store=company.store;
   let value;
   if(request.method==='GET') {
-    const actor=authenticateMember(store,token);
+    const actor=()=>authenticateMember(store,token);
     const artifactId=url.searchParams.get('artifactId');
     if(artifactId) {
-      const artifact=scopedArtifact(store,actor,artifactId);
+      const artifact=store.readSnapshot(()=>scopedArtifact(store,actor(),artifactId));
       const bytes=await readArtifactBytes(company,artifact);
-      const current=scopedArtifact(store,authenticateMember(store,token),artifactId);
+      const current=store.readSnapshot(()=>scopedArtifact(store,actor(),artifactId));
       assert(current.revision===artifact.revision,'CONFLICT','产物已变化，请重新下载。');
       response.writeHead(200,{'content-type':'application/octet-stream','content-disposition':'attachment',
         'content-length':bytes.length}); response.end(bytes); return;

@@ -108,7 +108,7 @@ export class Company {
         'goal.restore': () => restoreEntity(this, 'goal', args, actor),
         'agent.delete': () => deleteEntity(this, 'agent', args, actor),
         'agent.restore': () => restoreEntity(this, 'agent', args, actor),
-        'goal.create': () => this.createGoal(args, actor),
+        'goal.create': () => this.createGoal(args, actor, options.memberGoalTemplate),
         'goal.composition.recheck': () => this.recheckGoalComposition(args, actor),
         'plan.approval.decide': () => decidePlanApproval(this, args, actor, options.planCostSource),
         'goal.candidate_merge.confirm': () => decideCandidateMerge(this, args, actor, 'confirm'),
@@ -306,7 +306,13 @@ export class Company {
     }, SYSTEM);
     return this.store.put('goals', { ...goal, contractChange: { ...goal.contractChange, coordinationTaskId: task.id } });
   }
-  createGoal(args, actor) { if (projectActor(actor)) authorizeMemberCommand(this, actor, 'goal.create', args); else this.owner(actor); return this.createGoalRecord(args, actor); }
+  createGoal(args, actor, memberGoalTemplate) {
+    if (projectActor(actor)) {
+      authorizeMemberCommand(this, actor, 'goal.create', args);
+      if (memberGoalTemplate) args = { ...args, templateId: memberGoalTemplate };
+    } else this.owner(actor);
+    return this.createGoalRecord(args, actor);
+  }
   createGoalRecord(args, actor, options = {}) {
     const project = this.store.require('projects', args.projectId);
     assert(project.status !== 'deleted', 'ENTITY_DELETED', '请先恢复项目');

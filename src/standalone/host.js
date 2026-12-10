@@ -26,7 +26,8 @@ export async function runHost(context, { signal, onReady } = {}) {
   const { store, config } = context, { dataDir } = config;
   const company = new Company(store), adapter = new StandaloneAdapter(context);
   const workspaces = new VerifiedFileWorkspaces(dataDir, company), engine = new Engine(company, adapter, workspaces, { intervalMs: 250 });
-  const api = createAgentApi({ company, adapter, workspaces, engine, dataDir }, { dataDir });
+  const api = createAgentApi({ company, adapter, workspaces, engine, dataDir,
+    memberGoalTemplate: projectId => projectId === context.installation.projectId ? context.installation.templateId : undefined }, { dataDir });
   const deliveries = new EventDeliveries(store);
   const sessionId = randomUUID();
   let started = false;
