@@ -1,4 +1,4 @@
-import { acceptedGoalComposition, finalGoalComposition, GIT_COMPOSITION } from './composite-delivery.js';
+import { acceptedGoalComposition, finalGoalComposition, GIT_COMPOSITION, taskAutoMerge } from './composite-delivery.js';
 import { assert, digest, now, text } from './util.js';
 
 export const candidateMergeActive = request => ['queued', 'preparing', 'applying', 'reconciling'].includes(request?.status);
@@ -30,14 +30,14 @@ export function candidateMergeSelection(company, goal, allowDraining = false) {
     checkEvidence: digest(candidate.checks.map(check => [check.id, check.checkVersion, check.inputHash, check.environment, check.code, check.log?.hash ?? null])) };
 }
 
-export function candidateMergePolicy(company, project, targetMode) {
-  return digest({ project: project?.id, root: project?.repoRoot, mode: project?.mode, autoMerge: project?.autoMerge,
+export function candidateMergePolicy(company, project, targetMode, goal) {
+  return digest({ project: project?.id, root: project?.repoRoot, mode: project?.mode, autoMerge: taskAutoMerge(project, goal),
     status: project?.status ?? null, allowedRoots: company.policy().allowedProjectRoots,
     ...(targetMode === 'bare' ? { deliveryRepository: project?.deliveryRepository ?? null } : {}) });
 }
 
 export function candidateMergeMatches(company, goal, request, allowDraining = false) {
-  return !!request && request.policy === candidateMergePolicy(company, company.store.get('projects', goal.projectId), request.targetMode) &&
+  return !!request && request.policy === candidateMergePolicy(company, company.store.get('projects', goal.projectId), request.targetMode, goal) &&
     digest(candidateMergeSelection(company, goal, allowDraining)) === digest(request.selection) &&
     (!requiresDeliveryApproval(goal) || (!returnedDeliveryVersion(goal, request.selection.version) &&
       (!candidateMergeActive(request) || approvedDelivery(company, goal, request))));

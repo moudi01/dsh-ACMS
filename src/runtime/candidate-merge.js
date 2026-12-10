@@ -181,7 +181,7 @@ export async function previewCandidateMerge(company, workspaces, input, signal) 
   assertDeliveryVersionNotReturned(goal, selection);
   assert(!candidateMergeActive(goal.candidateMerge), 'CONFLICT', '已有确认请求正在执行或待核对。');
   const invoke = gitInvoker(run, signal);
-  const policy = candidateMergePolicy(company, project, targetMode);
+  const policy = candidateMergePolicy(company, project, targetMode, goal);
   const target = await inspectBasis(workspaces, project, goal, selection, ref, invoke, targetMode);
   const previewId = id('candidate_preview');
   const targetRef = targetMode === 'new' ? 'refs/heads/acms-deliveries/' + previewId.slice('candidate_preview_'.length) : ref;

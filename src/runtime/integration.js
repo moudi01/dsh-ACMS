@@ -9,15 +9,16 @@ import { executionOccupancy } from '../core/execution-capacity.js';
 import { readCommandCleanup } from './host-command.js';
 import { goalStopped } from '../core/goal-control.js';
 import { planBlocksWork } from '../core/plan-approval.js';
+import { taskAutoMerge } from '../core/composite-delivery.js';
 import { candidateMergeMatches, requiresDeliveryApproval } from '../core/candidate-confirmation.js';
 import { applyConfirmedCandidate, assertCandidateBranchWrite, candidateGitEnvironment } from './candidate-merge.js';
 import { acquireBareDeliveryFence, assertBareTargetIdentity, bareFenceRef, releaseBareDeliveryFence } from './bare-delivery-target.js';
 import { assertSourceDeliveryTarget } from './source-delivery-target.js';
 
-function contract(engine, projectId) {
-  const project = engine.store.require('projects', projectId);
+function contract(engine, goal) {
+  const project = engine.store.require('projects', goal.projectId);
   return digest({
-    root: project.repoRoot, mode: project.mode, status: project.status ?? null, autoMerge: project.autoMerge,
+    root: project.repoRoot, mode: project.mode, status: project.status ?? null, autoMerge: taskAutoMerge(project, goal),
     checks: project.checks, preparation: project.preparation ?? null, allowedRoots: engine.company.policy().allowedProjectRoots,
   });
 }
@@ -298,7 +299,7 @@ export async function executeIntegration(engine, taskId, compositionRecheckId = 
     const saved = engine.store.put('integrations', {
       id: id('integration'), taskId, goalId: task.goalId, projectId: task.projectId, generation: task.generation,
       artifactHash: task.artifactHash, artifactIds: task.artifactIds, goalContractVersion: contractVersion(goal),
-      contract: contract(engine, task.projectId), phase: 'preparing', ...(compositionRecheckId ? { compositionRecheckId } : {}),
+      contract: contract(engine, currentGoal), phase: 'preparing', ...(compositionRecheckId ? { compositionRecheckId } : {}),
       ...(candidateMergeId ? { candidateMergeId, candidateVersion: request.selection.version, confirmedBy: request.confirmedBy,
         targetRef: request.targetRef, basisRef: request.basisRef, basisHead: request.basisHead,
         ...(request.approvalFingerprint ? { deliveryApprovalFingerprint: request.approvalFingerprint } : {}) } : {}),
@@ -332,7 +333,7 @@ export async function executeIntegration(engine, taskId, compositionRecheckId = 
   };
   const guard = () => {
     assert(isCurrent(), 'STALE_INTEGRATION', 'Integration was stopped or replaced');
-    assert(contract(engine, task.projectId) === record.contract, 'INTEGRATION_POLICY_CHANGED', 'Project integration authorization or checks changed');
+    assert(contract(engine, engine.store.require('goals', task.goalId)) === record.contract, 'INTEGRATION_POLICY_CHANGED', 'Project integration authorization or checks changed');
   };
   const command = async (executable, args, cwd, options, apply) => {
     const commandId = id('command');

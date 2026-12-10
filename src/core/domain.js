@@ -205,8 +205,8 @@ export class Company {
     const deliveryApproval = args.deliveryApproval ?? previous?.deliveryApproval;
     const existingApproval = previous && this.store.list('goals').some(goal => goal.projectId === previous.id &&
       requiresDeliveryApproval(goal) && !['deleted', 'cancelled', 'archived'].includes(goal.status));
-    if (deliveryApproval || existingApproval) assert(compositionMode({ mode, autoMerge }) === GIT_COMPOSITION && checks.length > 0,
-      'DELIVERY_APPROVAL_PROJECT', '此项目启用了交付审批，或已有目标使用交付审批。请保留 Git 工作副本、关闭自动合入并配置至少一项项目验收检查。');
+    if (deliveryApproval || existingApproval) assert(mode === 'git' && checks.length > 0,
+      'DELIVERY_APPROVAL_PROJECT', '此项目启用了交付审批，或已有目标使用交付审批。请保留 Git 工作副本和至少一项项目验收检查。');
     const project = this.store.put("projects", { ...previous, id: previous?.id ?? id("project"), name: text(args.name ?? previous?.name, "name", 200), repoRoot: text(args.repoRoot ?? previous?.repoRoot, "repoRoot", 4096), mode, checks, preparation, autoMerge,
       ...(args.deliveryRepository === undefined ? {} : { deliveryRepository }), ...(args.planApproval === undefined ? {} : { planApproval: args.planApproval }),
       ...(args.deliveryApproval === undefined ? {} : { deliveryApproval }),
@@ -302,15 +302,15 @@ export class Company {
     if (args.costLimitUsd !== undefined) assert(actor.kind === 'owner', 'OWNER_REQUIRED', '只有所有者可以启用目标金额上限。');
     assert(args.deliveryMode === undefined || [GIT_COMPOSITION, COPY_COMPOSITION].includes(args.deliveryMode),
       'INVALID_INPUT', '未知的目标交付方式。');
-    if (args.deliveryMode) assert(actor.kind === 'owner' && args.deliveryMode === compositionMode(project), 'COMPOSITE_PROJECT',
-      '完整候选由所有者在匹配的目录副本或关闭自动合并的 Git 项目上启用。');
     const template = this.store.require('templates', args.templateId ?? args.workflowId ?? 'base');
     const approvalRequired = project.planApproval === true || template.planApproval === true;
     const costPlanning = args.costLimitUsd !== undefined;
     const deliveryApproval = project.deliveryApproval === true || template.deliveryApproval === true;
-    if (deliveryApproval) assert(compositionMode(project) === GIT_COMPOSITION && project.checks.length > 0 &&
+    if (args.deliveryMode) assert(actor.kind === 'owner' && args.deliveryMode === compositionMode(project, { deliveryApproval }), 'COMPOSITE_PROJECT',
+      '完整候选需要所有者选择匹配的副本方式。Git 项目还需关闭自动合入或启用目标交付审批。');
+    if (deliveryApproval) assert(project.mode === 'git' && project.checks.length > 0 &&
       (!args.deliveryMode || args.deliveryMode === GIT_COMPOSITION), 'DELIVERY_APPROVAL_PROJECT',
-    '交付审批要求使用完整 Git 候选。请选择关闭自动合入且已配置验收检查的 Git 项目，或选择无需交付审批的模板。');
+    '交付审批要求使用完整 Git 候选。请选择已配置验收检查的 Git 项目，或选择无需交付审批的模板。');
     const deliveryMode = deliveryApproval ? GIT_COMPOSITION : args.deliveryMode;
     assert(!approvalRequired || args.plan !== false || actor.kind === 'owner', 'OWNER_REQUIRED', '启用计划审批后，只有所有者可创建无需规划的手工目标。');
     const constraints = options.constraints ?? [];
@@ -465,7 +465,7 @@ export class Company {
     this.owner(actor);
     const goal = this.store.require('goals', args.id);
     assertGoalOpen(goal);
-    assert(usesComposition(goal) && goal.deliveryMode === compositionMode(this.store.require('projects', goal.projectId)),
+    assert(usesComposition(goal) && goal.deliveryMode === compositionMode(this.store.require('projects', goal.projectId), goal),
       'COMPOSITE_PROJECT', '该目标没有可重新核对的完整候选。');
     assert(goal.contractChange?.status !== 'pending', 'CONTRACT_PENDING', '请先确认当前目标合同。');
     if (goal.compositionRecheck && goal.compositionRecheck.status !== 'failed') return goal;
