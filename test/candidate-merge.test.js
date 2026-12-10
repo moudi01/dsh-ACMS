@@ -61,7 +61,7 @@ async function failure(response, code, status = 409) {
   return body.error;
 }
 
-async function setup(t, { review, autoMerge = false, deliveryApproval = false, linked = false } = {}) {
+async function setup(t, { review, autoMerge = false, deliveryApproval = false, linked = false, nested = false } = {}) {
   let revisionFeedback;
   const f = await fixture(t, async input => {
     const cwd = input.task.workspace.path;
@@ -76,6 +76,10 @@ async function setup(t, { review, autoMerge = false, deliveryApproval = false, l
     if (input.task.generation > 1) revisionFeedback = input.prompt;
     await fs.writeFile(path.join(cwd, 'README.md'), input.task.generation > 1 ? '# Revised and checked\n' : '# Checked update\n');
     await fs.writeFile(path.join(cwd, 'raw.bin'), binary);
+    if (nested) {
+      await fs.mkdir(path.join(cwd, 'assets'), { recursive: true });
+      await fs.writeFile(path.join(cwd, 'assets', 'candidate.txt'), 'checked candidate');
+    }
     return { outcome: 'completed', artifacts: [{ path: 'raw.bin' }] };
   });
   await fs.writeFile(path.join(f.source, 'obsolete.txt'), 'baseline file');
@@ -154,7 +158,7 @@ async function setup(t, { review, autoMerge = false, deliveryApproval = false, l
     deliveryHash: f.company.deliveryHash(goal.id), basisRef: selectedBasis, targetMode });
   const confirmArgs = request => ({ id: goal.id, previewId: request.id, version: request.selection.version,
     deliveryHash: request.selection.deliveryHash, basisHead: request.basisHead, basisRef: request.basisRef, targetRef: request.targetRef,
-    ...(request.targetMode === 'bare' ? { targetMode: 'bare', targetRoot: request.targetRoot } : {}) });
+    ...(['bare', 'checkout'].includes(request.targetMode) ? { targetMode: request.targetMode, targetRoot: request.targetRoot } : {}) });
   const waitMerge = status => until(() => {
     const request = current().candidateMerge;
     if (request?.status === status) return request;
@@ -186,6 +190,153 @@ async function absentFences(target) {
 }
 
 const approvalArgs = (scenario, request, reason) => ({ ...scenario.confirmArgs(request), approvalFingerprint: request.approvalFingerprint, reason });
+
+test('owner updates the checked-out branch, index and files from the reviewed candidate once', async t => {
+  const review = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+  const s = await setup(t, { review, deliveryApproval: true, linked: true, nested: true });
+  const { f, source, base, routes } = s;
+  await f.start();
+  try {
+    let reviewing = false;
+    review.entered.promise.then(() => { reviewing = true; });
+    await until(() => { s.checkWork(); return reviewing; }, 75000, s.diagnostics);
+    await failure(await s.preview(basisRef, 'checkout'), 'CANDIDATE_NOT_READY');
+    assert.equal(await git(source, 'rev-parse', 'HEAD'), base);
+  } finally { review.release.resolve(); }
+  await s.ready();
+  const preview = () => s.preview(basisRef, 'checkout');
+  await failure(await s.preview('refs/heads/main', 'checkout'), 'TARGET_CHANGED');
+  const refused = await success(await preview());
+  await success(await routes.decision('reject', approvalArgs(s, refused, 'Keep original checkout')));
+  assert.equal(await git(source, 'rev-parse', 'HEAD'), base);
+  assert.equal(await fs.readFile(path.join(source, 'obsolete.txt'), 'utf8'), 'baseline file');
+  const chosen = await success(await preview());
+  const approve = approvalArgs(s, chosen, 'Apply exact checked-out delivery');
+  await failure(await routes.decision('approve', { ...approve, targetMode: 'bare' }), 'STALE_CANDIDATE_CONFIRMATION');
+  await fs.writeFile(path.join(source, 'local.txt'), 'owner notes');
+  await fs.mkdir(path.join(source, 'assets'));
+  await fs.writeFile(path.join(source, 'assets', 'notes.txt'), 'owner sibling');
+  await success(await routes.decision('approve', approve));
+  const result = (await s.waitMerge('applied')).result;
+  assert(result.checkoutVerified);
+  assert.equal(await git(source, 'rev-parse', 'HEAD'), result.integratedCommit);
+  assert.equal(await git(source, 'write-tree'), chosen.selection.tree);
+  assert.deepEqual(await fs.readFile(path.join(source, 'raw.bin')), binary);
+  await assert.rejects(fs.stat(path.join(source, 'obsolete.txt')), { code: 'ENOENT' });
+  assert.equal(await fs.readFile(path.join(source, 'local.txt'), 'utf8'), 'owner notes');
+  assert.equal(await fs.readFile(path.join(source, 'assets', 'notes.txt'), 'utf8'), 'owner sibling');
+  assert.equal(await fs.readFile(path.join(source, 'assets', 'candidate.txt'), 'utf8'), 'checked candidate');
+  assert.equal(await git(f.source, 'rev-parse', 'HEAD'), base);
+  await success(await routes.decision('approve', approve));
+  assert.equal(s.applyCalls(), 1);
+  const same = await success(await preview());
+  await success(await routes.decision('approve', approvalArgs(s, same, 'Already applied')));
+  assert.equal((await s.waitMerge('applied')).result.proof, 'target-tree');
+  assert.equal(s.applyCalls(), 1);
+});
+
+test('checked-out delivery preserves staged, hidden and ignored owner changes', async t => {
+  const s = await setup(t);
+  const { f, source, base, routes } = s;
+  await f.start();
+  await s.ready();
+  const preview = () => s.preview('refs/heads/main', 'checkout');
+  const chosen = await success(await preview());
+  await fs.writeFile(path.join(source, 'README.md'), 'owner edit');
+  await git(source, 'add', '--', 'README.md');
+  await failure(await routes.decision('confirm', s.confirmArgs(chosen)), 'TARGET_CHANGED');
+  assert.equal(await git(source, 'show', ':README.md'), 'owner edit');
+  await git(source, 'restore', '--staged', '--', 'README.md');
+  await git(source, 'update-index', '--assume-unchanged', 'README.md');
+  await failure(await preview(), 'TARGET_CHANGED');
+  assert.equal(await fs.readFile(path.join(source, 'README.md'), 'utf8'), 'owner edit');
+  await git(source, 'update-index', '--no-assume-unchanged', 'README.md');
+  await git(source, 'restore', '--', 'README.md');
+  await fs.appendFile(path.join(source, '.git/info/exclude'), '\nraw.bin\n');
+  s.afterGuard(() => fs.writeFile(path.join(source, 'raw.bin'), 'ignored local content'));
+  await success(await routes.decision('confirm', s.confirmArgs(chosen)));
+  await s.waitMerge('reconciling');
+  assert.equal(await git(source, 'rev-parse', 'HEAD'), base);
+  assert.equal(await git(source, 'diff', '--cached', '--name-only'), '');
+  assert.equal(await fs.readFile(path.join(source, 'raw.bin'), 'utf8'), 'ignored local content');
+  assert.equal(await fs.readFile(path.join(source, 'obsolete.txt'), 'utf8'), 'baseline file');
+  await fs.rename(path.join(source, 'raw.bin'), path.join(source, 'owner-saved.bin'));
+  await success(await routes.decision('reconcile', { id: s.goal.id, previewId: chosen.id }));
+  await until(() => s.current().candidateMerge.status === 'failed', 75000, s.diagnostics);
+});
+
+test('a checked-out delivery rechecks partial checkout and owner edits after restart without replaying the write', async t => {
+  const s = await setup(t);
+  const { f, source, base, routes } = s;
+  await f.start();
+  await s.ready();
+  const chosen = await success(await s.preview('refs/heads/main', 'checkout'));
+  let cleanupFile;
+  s.afterGuard(async () => {
+    const record = f.store.list('integrations').find(row => row.candidateMergeId === chosen.id);
+    // Reproduce the durable on-disk state between Git's prepared checkout and ref commit.
+    await git(source, 'read-tree', '-u', '-m', base, record.integratedCommit);
+    cleanupFile = path.join(f.dataDir, 'integration-receipts', record.commandId + '.json');
+    throw cleanupError('fixture interrupted before ref commit');
+  });
+  await success(await routes.decision('confirm', s.confirmArgs(chosen)));
+  await s.waitMerge('reconciling');
+  await f.engine.stop();
+  await receipt(cleanupFile, { exitCode: 1 });
+  await f.engine.start();
+  await until(() => s.current().candidateMerge.reason?.includes('索引与工作文件'), 75000, s.diagnostics);
+  assert.equal(await git(source, 'rev-parse', 'HEAD'), base);
+  assert.equal(await git(source, 'write-tree'), chosen.selection.tree);
+  await fs.writeFile(path.join(source, 'README.md'), 'owner edit during recovery');
+  await success(await routes.decision('reconcile', { id: s.goal.id, previewId: chosen.id }));
+  await until(() => !s.current().candidateMerge.recoveryRequested, 75000, s.diagnostics);
+  assert.equal(await fs.readFile(path.join(source, 'README.md'), 'utf8'), 'owner edit during recovery');
+  assert.equal(s.current().candidateMerge.status, 'reconciling');
+  await fs.rename(path.join(source, 'README.md'), path.join(source, 'owner-saved.txt'));
+  await git(source, 'restore', '--source=HEAD', '--staged', '--worktree', '--', 'README.md', 'raw.bin', 'obsolete.txt');
+  // The old index may still be intact while the first newly added file has
+  // been written. It must be accounted for even when Git ignores it.
+  await fs.appendFile(path.join(source, '.git/info/exclude'), '\nraw.bin\n');
+  await fs.writeFile(path.join(source, 'raw.bin'), binary);
+  await success(await routes.decision('reconcile', { id: s.goal.id, previewId: chosen.id }));
+  await until(() => !s.current().candidateMerge.recoveryRequested, 75000, s.diagnostics);
+  assert.equal(s.current().candidateMerge.status, 'reconciling');
+  assert.deepEqual(await fs.readFile(path.join(source, 'raw.bin')), binary);
+  await fs.writeFile(path.join(source, 'owner-commit.txt'), 'later independent commit');
+  await git(source, 'add', '--', 'owner-commit.txt');
+  await git(source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '-m', 'Later owner work');
+  const later = await git(source, 'rev-parse', 'HEAD');
+  await success(await routes.decision('reconcile', { id: s.goal.id, previewId: chosen.id }));
+  await until(() => !s.current().candidateMerge.recoveryRequested, 75000, s.diagnostics);
+  assert.equal(s.current().candidateMerge.status, 'reconciling');
+  assert.deepEqual(await fs.readFile(path.join(source, 'raw.bin')), binary);
+  await fs.rename(path.join(source, 'raw.bin'), path.join(source, 'owner-saved.bin'));
+  await success(await routes.decision('reconcile', { id: s.goal.id, previewId: chosen.id }));
+  await until(() => s.current().candidateMerge.status === 'failed', 75000, s.diagnostics);
+  assert.equal(await fs.readFile(path.join(source, 'owner-saved.txt'), 'utf8'), 'owner edit during recovery');
+  assert.equal(await git(source, 'rev-parse', 'HEAD'), later);
+  assert.equal(s.applyCalls(), 0);
+});
+
+test('a late checkout to another branch at the same HEAD cannot redirect the approved delivery', async t => {
+  const s = await setup(t);
+  const { f, source, base, routes } = s;
+  await f.start();
+  await s.ready();
+  const chosen = await success(await s.preview('refs/heads/main', 'checkout'));
+  s.afterGuard(() => git(source, 'switch', 'delivery'));
+  await success(await routes.decision('confirm', s.confirmArgs(chosen)));
+  await s.waitMerge('reconciling');
+  assert.equal(await git(source, 'symbolic-ref', 'HEAD'), basisRef);
+  assert.equal(await git(source, 'rev-parse', 'main'), base);
+  assert.equal(await git(source, 'rev-parse', 'delivery'), base);
+  assert.equal(await git(source, 'write-tree'), chosen.basisTree);
+  await assert.rejects(fs.stat(path.join(source, 'raw.bin')), { code: 'ENOENT' });
+  await git(source, 'switch', 'main');
+  await success(await routes.decision('reconcile', { id: s.goal.id, previewId: chosen.id }));
+  await until(() => s.current().candidateMerge.status === 'failed', 75000, s.diagnostics);
+  assert.equal(s.applyCalls(), 1);
+});
 
 async function checkpointReader(t, { f, goal }) {
   const { token } = f.command('agentCredential.create', { name: 'Delivery monitor', projectIds: [goal.projectId],
