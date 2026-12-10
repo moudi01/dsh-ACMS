@@ -9,7 +9,7 @@ import { runActionBatch } from './action-batch.js';
 import { authorizeUserAgent, assertUserAgentAnswer, createCredentialRecord, createExternalProject, credentialSnapshot, revokeCredential, submitGoal, updateCredentialScope } from "./external-access.js";
 import { deleteEntity, restoreEntity, recordChange, restartForChange } from './entity-management.js';
 import { canExtendGoalRuntime, goalRuntimeLimit, goalRuntimeSpent, MAX_GOAL_RUNTIME_MS, pendingGoalTimeBox } from './runtime-budget.js';
-import { createGoalCostBudget, extendGoalCostBudget, goalCostBudgetView } from './goal-cost-budget.js';
+import { createGoalCostBudget, extendGoalCostBudget, goalCostBudgetView, reconcileOwnerCost } from './goal-cost-budget.js';
 import { installPendingCostPlans } from './plan-cost-budget.js';
 import { deferOptionalCostScope, withdrawOptionalDeferral } from './cost-optional.js';
 import { normalizePreferenceOrder, normalizeRequirements, sanitizePreferences } from './model-selection.js';
@@ -91,7 +91,8 @@ export class Company {
         'goal.edit': () => this.editGoal(args, actor),
         'goal.runtime.extend': () => this.extendGoalRuntime(args, actor),
         'goal.cost_budget.extend': () => this.extendGoalCost(args, actor),
-        'goal.cost_budget.defer_optional': () => deferOptionalCostScope(this, args, actor, options.planCostSource),
+        'goal.cost_budget.reconcile': () => reconcileOwnerCost(this.store, args, actor),
+        'goal.cost_budget.defer_optional': () => deferOptionalCostScope(this, args, actor, options.dispatchCostSource ?? options.planCostSource, options.planCostSource),
         'goal.pause': () => controlGoal(this, args, actor, 'pause'),
         'goal.resume': () => controlGoal(this, args, actor, 'resume'),
         'goal.cancel': () => controlGoal(this, args, actor, 'cancel'),
@@ -300,6 +301,10 @@ export class Company {
     const project = this.store.require('projects', args.projectId);
     assert(project.status !== 'deleted', 'ENTITY_DELETED', '请先恢复项目');
     if (args.costLimitUsd !== undefined) assert(actor.kind === 'owner', 'OWNER_REQUIRED', '只有所有者可以启用目标金额上限。');
+    if (args.bestEffortEstimateUsd !== undefined || args.compareCostRoutes !== undefined) {
+      assert(actor.kind === 'owner', 'OWNER_REQUIRED', '只有所有者可以设置目标的尽力控制和费用选路。');
+      assert(args.costLimitUsd !== undefined, 'INVALID_INPUT', '请先设置目标金额上限。');
+    }
     assert(args.deliveryMode === undefined || [GIT_COMPOSITION, COPY_COMPOSITION].includes(args.deliveryMode),
       'INVALID_INPUT', '未知的目标交付方式。');
     const template = this.store.require('templates', args.templateId ?? args.workflowId ?? 'base');
@@ -317,7 +322,7 @@ export class Company {
     let goal = this.store.put("goals", { id: id("goal"), title: text(args.title, "title", 300), description: text(args.description, "description"), acceptance: text(args.acceptance, "acceptance"), projectId: args.projectId, templateId: template.id, templateSnapshot: clone(template), status: args.plan === false ? "active" : "planning", contractVersion: 1, runtimeMs: 0, priority: integer(args.priority ?? 50, "priority", 0, 100), ...(deliveryMode ? { deliveryMode } : {}),
       ...(deliveryApproval ? { deliveryApproval: { project: project.deliveryApproval === true, template: template.deliveryApproval === true } } : {}),
       ...(options.source ? { source: options.source } : {}), ...(constraints.length ? { constraints } : {}) });
-    if (args.costLimitUsd !== undefined) createGoalCostBudget(this.store, goal.id, args.costLimitUsd, actor);
+    if (args.costLimitUsd !== undefined) createGoalCostBudget(this.store, goal.id, args.costLimitUsd, actor, args);
     if (args.plan !== false) {
       const manager = this.store.list('agents').find(a => a.role === 'manager' && a.status === 'available' && !a.goalId);
       assert(manager, 'MANAGER_REQUIRED', '请先创建可分配的管理角色');
@@ -622,7 +627,8 @@ export class Company {
     const reconciling = task.status === 'reconciling' || pending.some(a => a.status === 'reconciling' || a.cleanupUncertain);
     const cancellation = target === 'cancelled' ? { cancelledAt: now(), cancelledBy: actor?.kind === 'owner' ? 'owner' : actor?.id ?? 'system', cancelReason: typeof args.reason === 'string' ? args.reason : null } : {};
     const saved = this.store.put('tasks', { ...task, status: active ? (reconciling ? 'reconciling' : 'stopping') : target, resumeStatus: task.status,
-      stopRequested: active ? target : null, recoveryRequested: active, goalPauseId, ...cancellation }, args.expectedRevision);
+      stopRequested: active ? target : null, recoveryRequested: active, goalPauseId, ...cancellation,
+      ...(target === 'cancelled' && approvalPlanner && task.blocker?.awaitingPlanningBill ? { blocker: null } : {}) }, args.expectedRevision);
     if (target === 'cancelled') discardDeferredResult(this.store, task.activeAttemptId);
     if (target === 'cancelled') this.invalidateInteractions(task.id, '任务已取消');
     if (target === 'cancelled' && approvalPlanner) supersedePendingPlan(this.store, task, actor, '所属目标已取消');

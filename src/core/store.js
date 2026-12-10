@@ -281,6 +281,12 @@ export class Store {
       AND json_extract(body,'$.status')='awaiting-receipt' AND rowid > ? ORDER BY rowid LIMIT ?`)
       .all(after, limit).map(({ cursor, body }) => ({ cursor, row: JSON.parse(body) }));
   }
+  settledPlanningBills() {
+    return this.db.prepare(`SELECT task.id, task.revision FROM entities task JOIN entities bill
+      ON bill.collection='goalCostAttempts' AND bill.id=json_extract(task.body,'$.blocker.awaitingPlanningBill')
+      WHERE task.collection='tasks' AND json_extract(task.body,'$.status')='blocked'
+      AND json_extract(bill.body,'$.status')='settled'`).all();
+  }
   put(collection, entity, expectedRevision) {
     const old = this.get(collection, entity.id);
     if (expectedRevision !== undefined) assert((old?.revision ?? 0) === expectedRevision, "CONFLICT", "This record changed; refresh and retry", { collection, id: entity.id });

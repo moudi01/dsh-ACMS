@@ -147,6 +147,8 @@ export function createRoutes(runtime) {
         await workspaces.validateProject({ ...args.project, mode: args.project?.mode ?? 'copy' });
       }
       const options = ['plan.approval.decide', 'goal.cost_budget.defer_optional'].includes(input.name) ? { planCostSource: engine.adapter?.taskCost } : {};
+      if (input.name === 'goal.cost_budget.defer_optional' && company.store.get('tasks', args.taskId)?.costBudgetHold?.bound?.kind === 'owner-estimate')
+        options.dispatchCostSource = engine.adapter?.bestEffortCost;
       let result = company.command(OWNER, input.requestId, input.name, args, options);
       const projectId = input.name === 'project.save' ? result.id : result?.projectId ?? (result?.goalId ? company.store.get('goals', result.goalId)?.projectId : null);
       if (projectId && company.store.get('projects', projectId)?.status !== 'deleted' && workspaces.publishProject) {
@@ -245,7 +247,7 @@ export function createRoutes(runtime) {
           'CANDIDATE_NOT_READY', 'STALE_CANDIDATE_CONFIRMATION', 'TARGET_CHANGED', 'TARGET_BASE_CHANGED',
           'PLAN_APPROVAL_REQUIRED', 'STALE_PLAN_APPROVAL', 'PLAN_CLEANUP_PENDING', 'PLAN_CONFLICT',
           'DELIVERY_APPROVAL_REQUIRED', 'DELIVERY_REVISION_REQUIRED', 'DELIVERY_APPROVAL_PROJECT',
-          'COST_BUDGET_DISABLED', 'COST_CONTRACT_BREACH', 'COST_PLAN_ESTIMATE_REQUIRED', 'COST_PLAN_ESTIMATE_STALE',
+          'COST_BUDGET_DISABLED', 'COST_CONTRACT_BREACH', 'COST_PLAN_ESTIMATE_REQUIRED', 'COST_PLAN_ESTIMATE_STALE', 'COST_CLEANUP_PENDING', 'COST_AUTHORIZATION_STALE',
           'COST_PLAN_LIMIT', 'COST_PLAN_UNSCOPED_WORK', 'COST_OPTIONAL_STALE', 'COST_OPTIONAL_PENDING', 'COST_OPTIONAL_SCOPE',
           'TARGET_BRANCH_EXISTS', 'TARGET_REF_UNSUPPORTED', 'BARE_TARGET_BUSY', 'BARE_TARGET_CHANGED'].includes(e.code) ? 409
           : ['FORBIDDEN', 'OWNER_REQUIRED', 'SCOPE_DENIED', 'PROJECT_PATH_DENIED'].includes(e.code) ? 403 : 400;

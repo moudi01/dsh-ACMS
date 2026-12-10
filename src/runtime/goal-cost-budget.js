@@ -18,6 +18,12 @@ function taskCostExecutor(adapter) {
     typeof executor.reconcile === 'function' ? executor : null;
 }
 
+function bestEffortExecutor(adapter) {
+  const executor = adapter.bestEffortCost;
+  return typeof executor?.id === 'string' && typeof executor.start === 'function' &&
+    typeof executor.reconcile === 'function' ? executor : null;
+}
+
 function quoteTaskCost(engine, input) {
   const executor = taskCostExecutor(engine.adapter);
   const route = goalCostRoute(input.routeSelection);
@@ -27,7 +33,12 @@ function quoteTaskCost(engine, input) {
     catch { /* No current authoritative quote means no dispatch. */ }
   }
   const bound = quote ? { executorId: executor.id, quoteId: quote.quoteId, upperMicros: quote.upperMicros, currency: quote.currency, route: quote.route } : null;
-  return { executor, route, bound: validGoalCostBound(bound, route) ? bound : null };
+  if (validGoalCostBound(bound, route)) return { executor, route, bound };
+  const budget = engine.store.get('goalCostBudgets', input.attempt.goalId);
+  const fallback = budget?.bestEffort && route && bestEffortExecutor(engine.adapter);
+  if (fallback) return { executor: fallback, route, bound: { kind: 'owner-estimate', executorId: fallback.id,
+    estimateMicros: budget.bestEffort.estimateMicros, quoteId: 'owner-estimate', currency: budget.currency, route } };
+  return { executor, route, bound: null };
 }
 
 export function admitTaskCost(engine, input) {
@@ -37,7 +48,7 @@ export function admitTaskCost(engine, input) {
   const { executor, route, bound } = quoteTaskCost(engine, input);
   if (input.task.origin?.kind === 'manager-plan' && bound) {
     const goal = store.require('goals', input.attempt.goalId);
-    const denied = assessOptionalDispatch(engine.company, goal, budget, input.task, bound, executor);
+    const denied = assessOptionalDispatch(engine.company, goal, budget, input.task, bound, engine.adapter.taskCost);
     if (denied) return { denied: { ...denied, attemptId: input.attempt.id, quotedAt: now() } };
   }
   const result = reserveGoalCost(store, input.attempt, bound, route);
@@ -59,7 +70,7 @@ export function closeOptionalDeferralQuote(engine, attempt, input = null, failur
   const task = previous.activeAttemptId === saved.id ? store.put('tasks', { ...previous,
     status: previous.stopRequested ?? 'blocked', stopRequested: null, recoveryRequested: false, resumeOnStart: false }) : previous;
   const goal = store.require('goals', task.goalId);
-  finishOptionalDeferral(engine.company, goal, task, completed, quote.executor, quote.bound, failure);
+  finishOptionalDeferral(engine.company, goal, task, completed, quote.executor, quote.bound, failure, engine.adapter.taskCost);
   if (previous.activeAttemptId === saved.id && previous.stopRequested)
     store.event('task.stop.completed', task.id, { status: previous.stopRequested, attemptId: saved.id }, SYSTEM);
   store.event('attempt.cleanup.confirmed', saved.id, { taskId: task.id, noLaunch: true }, SYSTEM);
@@ -69,7 +80,8 @@ export function closeOptionalDeferralQuote(engine, attempt, input = null, failur
 export function assertTaskCostCurrent(engine, executor, authorization) {
   const row = engine.store.get('goalCostAttempts', authorization.id);
   const budget = engine.store.require('goalCostBudgets', authorization.goalId);
-  assert(taskCostExecutor(engine.adapter) === executor && row?.status === 'reserved' &&
+  const current = authorization.kind === 'best-effort' ? bestEffortExecutor(engine.adapter) : taskCostExecutor(engine.adapter);
+  assert(current === executor && row?.status === 'reserved' &&
     row.authorizationId === authorization.authorizationId && !budget.breach,
   'COST_AUTHORIZATION_STALE', '本次金额预留已失效，执行停止于下一次费用调用前。');
 }
@@ -79,7 +91,7 @@ export function matchesTaskCostAuthorization(authorization, fact) {
 }
 
 export async function reconcileTaskCost(engine, attempt, authorization) {
-  const executor = taskCostExecutor(engine.adapter);
+  const executor = authorization.kind === 'best-effort' ? bestEffortExecutor(engine.adapter) : taskCostExecutor(engine.adapter);
   if (executor?.id !== authorization.executorId) return { status: 'unknown', reason: '原金额执行器未能核对同一预留。' };
   const fact = await executor.reconcile(authorization, attempt);
   return matchesTaskCostAuthorization(authorization, fact) ? fact : { status: 'unknown', reason: '结束回执未匹配本次金额预留。' };
@@ -109,9 +121,7 @@ export function interruptUnlaunchedTaskCost(engine, attempt, authorization, erro
   const { store } = engine;
   engine.fenced();
   const saved = finishUnlaunchedTask(engine, attempt, 'interrupted', error.message);
-  markGoalCostCleanup(store, saved.id);
-  settleGoalCost(store, saved.id, { final: true, receiptId: 'host-no-dispatch', attemptId: saved.id,
-    authorizationId: authorization.authorizationId, currency: authorization.currency, amountMicros: '0' }, 'host-no-dispatch');
+  settleUndispatchedCost(store, authorization);
   const task = store.require('tasks', attempt.taskId);
   if (task.activeAttemptId === attempt.id && task.generation === attempt.taskGeneration &&
       (task.stopRequested || ['running', 'reconciling'].includes(task.status))) {
@@ -121,6 +131,12 @@ export function interruptUnlaunchedTaskCost(engine, attempt, authorization, erro
   }
   engine.company.releaseTemporaryAgent(attempt.agentId);
   store.event('task.cost_budget.launch_withdrawn', task.id, { attemptId: attempt.id }, SYSTEM, { goalId: task.goalId });
+}
+
+export function settleUndispatchedCost(store, authorization) {
+  markGoalCostCleanup(store, authorization.id);
+  settleGoalCost(store, authorization.id, { final: true, receiptId: 'host-no-dispatch', attemptId: authorization.id,
+    authorizationId: authorization.authorizationId, currency: authorization.currency, amountMicros: '0' }, 'host-no-dispatch');
 }
 
 export function releaseTaskCostWaits(engine) {
@@ -142,9 +158,9 @@ export function releaseTaskCostWaits(engine) {
     if (goalStopped(goal) || !matchesGoalContract(goal, task)) continue;
     if (hold?.code === OPTIONAL_COST_WAIT) {
       if (!refreshOptional || hold.reasonCode === 'affordable' || goal.contractChange?.status === 'pending') continue;
-      const executor = taskCostExecutor(engine.adapter);
+      const executor = hold.bound?.kind === 'owner-estimate' ? bestEffortExecutor(engine.adapter) : taskCostExecutor(engine.adapter);
       const sameBoundSource = executor?.id === hold.bound?.executorId && store.get('agents', task.agentId)?.revision === hold.agentRevision;
-      const next = sameBoundSource && assessOptionalDispatch(engine.company, goal, budget, task, hold.bound, executor);
+      const next = sameBoundSource && assessOptionalDispatch(engine.company, goal, budget, task, hold.bound, engine.adapter.taskCost);
       if (next) {
         if (hold.reasonCode !== next.reasonCode) store.put('tasks', { ...task,
           costBudgetHold: { ...next, attemptId: hold.attemptId, quotedAt: hold.quotedAt },
@@ -158,8 +174,8 @@ export function releaseTaskCostWaits(engine) {
 }
 
 export function settleAvailableTaskCosts(engine, attemptId) {
-  const executor = taskCostExecutor(engine.adapter);
-  if (!executor) return;
+  const strict = taskCostExecutor(engine.adapter), fallback = bestEffortExecutor(engine.adapter);
+  if (!strict && !fallback?.readReceipt) return;
   const { store } = engine;
   let rows;
   if (attemptId) rows = [store.get('goalCostAttempts', attemptId)];
@@ -170,7 +186,8 @@ export function settleAvailableTaskCosts(engine, attemptId) {
     rows = page.map(item => item.row);
   }
   for (const row of rows) {
-    if (row?.status !== 'awaiting-receipt' || row.executorId !== executor.id) continue;
+    const executor = row?.kind === 'best-effort' ? fallback : strict;
+    if (!executor?.readReceipt || row?.status !== 'awaiting-receipt' || row.executorId !== executor.id) continue;
     let fact;
     try { fact = executor.readReceipt(row); }
     catch { continue; } // Delayed, unavailable, or invalid proof keeps its reservation.

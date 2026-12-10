@@ -19,7 +19,7 @@ function phaseForecast(estimate, current, finished, mayHaveBegun) {
 function forecast(company, goal, budget, executor) {
   const { store } = company;
   const ledger = costPlanBalance(budget);
-  const booked = BigInt(ledger.settledMicros) + BigInt(ledger.reservedMicros);
+  const booked = BigInt(ledger.settledMicros) + BigInt(ledger.reservedMicros) - BigInt(ledger.bestEffortAttempt?.reservedMicros ?? '0');
   const result = { goalId: goal.id, enabled: true, asOf: now(), ledger: { ...ledger, revision: budget.revision },
     plan: null, coverage: { selected: 0, unstarted: 0, reserved: 0, delivered: 0, deferred: 0, unknown: 0, outsidePlan: 0 },
     unstartedMicros: null, acceptance: null, rework: null, coveredMicros: booked.toString(),
@@ -27,8 +27,9 @@ function forecast(company, goal, budget, executor) {
   if (closed.has(goal.status)) return { ...result, status: 'closed' };
 
   const reasons = new Set();
+  if (ledger.bestEffortAttempt) reasons.add('best-effort-unsettled');
   if (ledger.breach) reasons.add('cost-contract-breach');
-  if (ledger.awaitingReceiptAttempts > 0) reasons.add('awaiting-cost-receipt');
+  if (ledger.awaitingReceiptAttempts > 0 && !ledger.bestEffortAttempt) reasons.add('awaiting-cost-receipt');
   const plan = approvedCostPlan(store, goal);
   if (!plan) return { ...result, reasons: ['no-approved-estimate', ...reasons] };
   const { costPlan: cost } = plan;
@@ -70,7 +71,7 @@ function forecast(company, goal, budget, executor) {
     const allocation = byAttempt.get(attempt.id);
     if (attempt.preflightOnly || allocation?.source === 'host-no-dispatch') continue;
     if (attempt.status !== 'preparing' && !allocation) unverifiedTasks.add(attempt.taskId);
-    if (allocation?.status === 'reserved' && (attempt.cleanupUncertain || attempt.status === 'reconciling' ||
+    if (allocation?.status === 'reserved' && allocation.kind !== 'best-effort' && (attempt.cleanupUncertain || attempt.status === 'reconciling' ||
         (attempt.cleanupPending && attempt.finishedAt))) reasons.add('execution-cleanup-pending');
     if (!byTask.has(attempt.taskId)) continue;
     resultMayExist ||= attempt.resultAccepted === true || ['completed', 'reconciling'].includes(attempt.status);
@@ -121,7 +122,7 @@ function forecast(company, goal, budget, executor) {
     goal.completedContractVersion === contractVersion(goal) && coverage.delivered + coverage.deferred === coverage.selected;
   // A completed scope does not depend on a current quote for future work.
   if (!finished && result.plan.state === 'quote-stale') reasons.add('quote-stale');
-  if (finished && ledger.reservedAttempts > ledger.awaitingReceiptAttempts) reasons.add('execution-cleanup-pending');
+  if (finished && ledger.reservedAttempts > ledger.awaitingReceiptAttempts && !ledger.bestEffortAttempt) reasons.add('execution-cleanup-pending');
   result.unstartedMicros = finished || quoteCurrent ? unstarted.toString() : null;
   const phaseScope = quoteCurrent && !scopeChanged;
   // Stage estimates cover several possible activities. Once a stage may

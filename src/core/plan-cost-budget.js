@@ -10,6 +10,9 @@ export function costPlanBalance(budget) {
   const { currency, limitMicros, settledMicros, reportedAttempts, reservedMicros, reservedAttempts,
     awaitingReceiptAttempts, availableMicros, breach } = goalCostBudgetView(budget);
   return { currency, limitMicros, settledMicros, reportedAttempts, reservedMicros, reservedAttempts,
+    ...(budget.bestEffort ? { bestEffort: { estimateMicros: budget.bestEffort.estimateMicros },
+      bestEffortAttempt: budget.bestEffortAttempt ? { id: budget.bestEffortAttempt.id, reservedMicros: budget.bestEffortAttempt.reservedMicros } : null,
+      ownerSettledMicros: budget.ownerSettledMicros ?? '0', ownerSettledAttempts: budget.ownerSettledAttempts ?? 0 } : {}),
     awaitingReceiptAttempts, availableMicros, breach: !!breach };
 }
 
@@ -68,16 +71,28 @@ function readPlanEstimate(executor, goal, task, tasks, intent, context) {
   }
 }
 
-function matchesPlanQuote(plan, goal, task, executor, context) {
+function ownerPlanEstimate(budget, tasks, context) {
+  if (!budget?.bestEffort) return null;
+  const micros = budget.bestEffort.estimateMicros;
+  const basis = '所有者填写的单次模型费用估算';
+  return { source: 'owner', executorId: 'owner-estimate', quoteId: digest({ micros, currency: budget.currency }), currency: budget.currency,
+    tasks: tasks.map(task => ({ key: task.key, estimate: { micros, basis, route: null } })),
+    acceptance: { micros: context.review.finalReview ? micros : '0', basis: context.review.finalReview ? '一次最终审查' : '模板无需模型终审' },
+    rework: { micros, basis: '预留一次模型返工' } };
+}
+
+function matchesPlanQuote(company, plan, goal, task, executor, context) {
   const cost = plan.costPlan;
-  if (!cost?.estimate || executor?.id !== cost.estimate.executorId) return false;
-  const current = readPlanEstimate(executor, goal, task, plan.proposalTasks, cost.intent, context);
+  if (!cost?.estimate) return false;
+  const current = cost.estimate.source === 'owner'
+    ? ownerPlanEstimate(company.store.get('goalCostBudgets', goal.id), plan.proposalTasks, context)
+    : readPlanEstimate(executor, goal, task, plan.proposalTasks, cost.intent, context);
   return !!current && digest(current) === cost.estimateFingerprint;
 }
 
 export function isCostPlanEstimateCurrent(company, goal, plan, task, executor) {
   const context = costContext(company, goal, plan.proposalTasks);
-  return context.version === plan.costPlan.contextVersion && matchesPlanQuote(plan, goal, task, executor, context);
+  return context.version === plan.costPlan.contextVersion && matchesPlanQuote(company, plan, goal, task, executor, context);
 }
 
 export function approvedCostPlan(store, goal) {
@@ -156,16 +171,22 @@ export function assessCostPlan(engine, goal, task, proposalTasks, intent) {
       node.dependencies.some(key => byKey.get(key)?.importance !== 'required'))) {
     return { ...base, status: 'incomplete', reason: '必做任务依赖可选任务。请退回规划并补齐最低交付的前置任务。' };
   }
-  const estimate = readPlanEstimate(adapter.taskCost, goal, task, proposalTasks, intent, context);
+  const estimate = readPlanEstimate(adapter.taskCost, goal, task, proposalTasks, intent, context) ??
+    ownerPlanEstimate(submitted, proposalTasks, context);
   if (!estimate) return { ...base, status: 'incomplete', reason: '宿主还没有覆盖本计划的可信估算。请核对执行器报价能力后退回重新规划。' };
   const reserved = BigInt(estimate.acceptance.micros) + BigInt(estimate.rework.micros);
   const taskAmounts = new Map(estimate.tasks.map(row => [row.key, BigInt(row.estimate.micros)]));
   const minimum = requiredKeys.reduce((sum, key) => sum + taskAmounts.get(key), reserved);
   const full = [...taskAmounts.values()].reduce((sum, amount) => sum + amount, reserved);
-  const available = BigInt(submitted.availableMicros);
+  // The unbounded planning call holds the entire balance until its actual bill
+  // is reconciled. This projection selects scope only. Approval re-reads the ledger.
+  const planningHold = submitted.bestEffortAttempt?.id === task.activeAttemptId && submitted.bestEffortAttempt;
+  const available = planningHold ? BigInt(submitted.limitMicros) - BigInt(submitted.settledMicros) - BigInt(submitted.bestEffort.estimateMicros)
+    : BigInt(submitted.availableMicros);
   const fitsFull = !submitted.breach && full <= available;
   const fitsMinimum = !submitted.breach && minimum <= available;
   return { ...base, estimate, estimateFingerprint: digest(estimate), minimumMicros: minimum.toString(), fullMicros: full.toString(),
+    ...(planningHold ? { planningEstimateMicros: submitted.bestEffort.estimateMicros } : {}),
     selectedKeys: fitsFull ? proposalTasks.map(node => node.key) : requiredKeys,
     selectedMicros: (fitsFull ? full : minimum).toString(), status: fitsMinimum ? 'fits' : 'shortfall',
     reason: fitsFull ? null : fitsMinimum ? '可选任务已延期，以保留验收和返工额度。' :
@@ -182,7 +203,7 @@ export function recheckCostPlan(company, goal, plan, reprice) {
   assert(!costPlanHasUnscopedWork(company.store, goal.id), 'COST_PLAN_UNSCOPED_WORK',
     '此目标还有未纳入提案的旧任务，请先移除这些未派发任务。');
   if (reprice) {
-    assert(matchesPlanQuote(plan, goal, reprice.task, reprice.executor, context),
+    assert(matchesPlanQuote(company, plan, goal, reprice.task, reprice.executor, context),
       'COST_PLAN_ESTIMATE_STALE', '受信宿主估算已变化或无法核对。请退回此提案重新估算。');
   }
   const balance = costPlanBalance(company.store.require('goalCostBudgets', goal.id));

@@ -7,7 +7,7 @@ import { assertTaskReviewContextCurrent, prepareTaskReviewContext } from './revi
 import { verifyCollaboration, verifyDispatchCollaboration } from './collaboration.js';
 import { assertManagerContextCurrent, managerTaskContext } from './manager-task-context.js';
 import { selectionBlocked } from '../core/model-selection.js';
-import { acceptPlanFlow } from '../core/plan-ledger.js';
+import { acceptPlanFlow, releaseSettledPlanningBills } from '../core/plan-ledger.js';
 import { assertPlanAllowsWork, planBlocksDispatch, planBlocksWork } from '../core/plan-approval.js';
 import { acceptReviewFlow } from './review-flow.js';
 import { completeCoordination, coordinationAuthority, coordinateBlocker, coordinateExecutionLimit, findManager, canCoordinate, scheduleRepairFlow, timeBoxCoordinationKey, CAPACITY_LIMIT_CODES } from '../core/coordination.js';
@@ -25,7 +25,7 @@ import { readCommandCleanup } from './host-command.js';
 import { withAttemptUsage } from './attempt-usage.js';
 import { markGoalCostCleanup } from '../core/goal-cost-budget.js';
 import { admitTaskCost, assertTaskCostCurrent, closeOptionalDeferralQuote, holdTaskCost, interruptUnlaunchedTaskCost, matchesTaskCostAuthorization,
-  reconcileTaskCost, releaseTaskCostWaits, settleAvailableTaskCosts } from './goal-cost-budget.js';
+  reconcileTaskCost, releaseTaskCostWaits, settleAvailableTaskCosts, settleUndispatchedCost } from './goal-cost-budget.js';
 import { preparationForTask } from '../core/project-preparation.js';
 import { withdrawOptionalDeferral } from '../core/cost-optional.js';
 import { reviewCancellation } from '../core/task-actions.js';
@@ -283,6 +283,7 @@ export class Engine {
         }
       }
       if (this.company.policy().paused) return;
+      releaseSettledPlanningBills(this);
       this.store.transaction(() => {
         this.fenced();
         releaseGoalPauses(this.company);
@@ -779,6 +780,11 @@ export class Engine {
         if (this.store.ownsLease(this.owner, this.epoch)) this.store.transaction(() => interruptUnlaunchedTaskCost(this, attempt, authorization, error));
         return;
       }
+      if (authorization?.kind === 'best-effort' && error.noDispatchAuthorizationId === authorization.authorizationId) {
+        if (!this.store.ownsLease(this.owner, this.epoch)) return;
+        this.store.transaction(() => { this.fenced(); settleUndispatchedCost(this.store, authorization); });
+        costLaunchInvoked = false;
+      }
       if (error.cleanupUncertain) cleanupFailure = error;
       if (costLaunchInvoked && typeof activation?.dispose !== 'function') {
         recoveryFailure = Object.assign(new Error('金额预留已交给执行器，启动和清理尚未核对。'), { code: 'COST_CLEANUP_UNCONFIRMED', recoveryRequired: true });
@@ -833,7 +839,7 @@ export class Engine {
         }
         if (!usageReceipt && this.store.ownsLease(this.owner, this.epoch)) {
           const current = this.store.require('attempts', attempt.id);
-          const pairedReview = current.reviewResultRejected && current.provider?.startsWith('paired:') && !authorization;
+          const pairedReview = current.reviewResultRejected && current.provider?.startsWith('paired:') && (!authorization || authorization.kind === 'best-effort');
           if (pairedReview || (!current.meteredUsage && current.execution?.runtime === 'codex-app-server')) {
             try { usageReceipt = await this.adapter.reconcile?.(current); } catch { /* Unavailable receipt leaves usage unknown. */ }
           }
@@ -842,7 +848,7 @@ export class Engine {
           this.fenced();
           const saved = withAttemptUsage(this.store.require('attempts', attempt.id), usageReceipt);
           if (saved.reviewResultRejected) {
-            const paired = saved.provider?.startsWith('paired:') && !authorization;
+            const paired = saved.provider?.startsWith('paired:') && (!authorization || authorization.kind === 'best-effort');
             const cleanReplay = saved.reviewResultRejected.replayAt && saved.reviewResultRejected.replayAt === saved.deferredReplayAt;
             const cleanLive = !saved.deferredReplayAt && !recoveryFailure && typeof activation?.dispose === 'function';
             const cleanFact = paired && cleanLive ? usageReceipt : cleanReplay || cleanLive

@@ -1,4 +1,4 @@
-import { goalCostBudgetView, validGoalCostBound } from './goal-cost-budget.js';
+import { goalCostBudgetView, validGoalCostBound, validOwnerCostEstimate } from './goal-cost-budget.js';
 import { assertGoalOpen } from './goal-control.js';
 import { optionalDependentScope } from './hierarchy.js';
 import { approvedCostPlan, currentCostPlanTask, isCostPlanEstimateCurrent, matchesCostPlanWork, retainsCostPlanAssignment } from './plan-cost-budget.js';
@@ -77,7 +77,7 @@ export function assessOptionalDispatch(company, goal, budget, task, bound, execu
   }
   // A removed required record is also an unpriced gap, even after a purge.
   if (plan.nodes.some(node => !optionalKeys.has(node.key) && !critical.has(node.taskId))) known = false;
-  const priceCap = BigInt(bound.upperMicros);
+  const priceCap = BigInt(bound.kind === 'owner-estimate' ? bound.estimateMicros : bound.upperMicros);
   // The price source does not yet attribute consumed phase costs. Protect
   // both original allowances while any optional work is awaiting dispatch.
   if (known && priceCap + required + BigInt(acceptanceMicros) + BigInt(reworkMicros) <= BigInt(availableMicros)) return null;
@@ -86,7 +86,8 @@ export function assessOptionalDispatch(company, goal, budget, task, bound, execu
       '可选任务等待费用核对，当前无法确认必做、验收或返工所需金额。',
     planId: plan.id, planFingerprint: plan.fingerprint, releaseVersion: budget.releaseVersion,
     agentRevision: store.get('agents', task.agentId)?.revision ?? null,
-    bound: { executorId: bound.executorId, currency: bound.currency, quoteId: bound.quoteId, upperMicros: bound.upperMicros, route: bound.route },
+    bound: { executorId: bound.executorId, currency: bound.currency, quoteId: bound.quoteId, route: bound.route,
+      ...(bound.kind === 'owner-estimate' ? { kind: bound.kind, estimateMicros: bound.estimateMicros } : { upperMicros: bound.upperMicros }) },
     balance: { availableMicros, settledMicros: budget.settledMicros, reservedMicros: budget.reservedMicros,
       requiredMicros: known ? required.toString() : null, acceptanceMicros, reworkMicros } };
 }
@@ -123,7 +124,8 @@ function confirmableScope(company, args, executor) {
   assert(plan && budget && plan.fingerprint === args.planFingerprint && task?.goalId === goal.id &&
     hold?.planId === plan.id && hold.planFingerprint === plan.fingerprint && hold.code === OPTIONAL_COST_WAIT &&
     hold.attemptId && hold.attemptId === args.holdAttemptId &&
-    validGoalCostBound(hold.bound, hold.bound?.route) && executor?.id === hold.bound.executorId &&
+    (validGoalCostBound(hold.bound, hold.bound?.route) || validOwnerCostEstimate(hold.bound, hold.bound?.route, budget)) &&
+    executor?.id === hold.bound.executorId &&
     store.get('agents', task.agentId)?.revision === hold.agentRevision &&
     !['succeeded', 'archived', 'deleted'].includes(goal.status),
   'COST_OPTIONAL_STALE', '当前可选派工或费用来源已变化，请刷新后确认。');
@@ -145,12 +147,12 @@ function confirmableScope(company, args, executor) {
   return { goal, plan, budget, task, hold, scope, selected };
 }
 
-export function deferOptionalCostScope(company, args, actor, executor) {
+export function deferOptionalCostScope(company, args, actor, executor, planCostSource = executor) {
   assert(actor.kind === 'owner', 'OWNER_REQUIRED', '只有所有者可确认本轮延期。');
   const { store } = company;
   const { goal, budget, task, hold, scope } = confirmableScope(company, args, executor);
   assert(!optionalDeferralPending(goal.costBudgetDeferralRequest), 'COST_OPTIONAL_PENDING', '此目标已有延期核价，请等待结果。');
-  const current = assessOptionalDispatch(company, goal, budget, task, hold.bound, executor);
+  const current = assessOptionalDispatch(company, goal, budget, task, hold.bound, planCostSource);
   assert(current?.reasonCode === 'shortfall', 'COST_OPTIONAL_STALE', '当前余量不足尚未确认，请重新核对该可选任务。');
   const request = { id: id('cost-deferral'), status: 'queued', taskId: task.id, taskIds: scope, holdAttemptId: hold.attemptId,
     generation: task.generation, planFingerprint: args.planFingerprint, by: actor.id, requestedAt: now(),
@@ -159,7 +161,7 @@ export function deferOptionalCostScope(company, args, actor, executor) {
   return store.put('goals', { ...goal, costBudgetDeferralRequest: request });
 }
 
-export function finishOptionalDeferral(company, goal, task, attempt, executor, bound, failure) {
+export function finishOptionalDeferral(company, goal, task, attempt, executor, bound, failure, planCostSource = executor) {
   const { store } = company;
   const request = goal.costBudgetDeferralRequest;
   if (!optionalDeferralPending(request) || request.id !== attempt.costDeferralRequestId) return;
@@ -169,7 +171,9 @@ export function finishOptionalDeferral(company, goal, task, attempt, executor, b
     assert(!failure, 'COST_OPTIONAL_STALE', failure);
     assert(!company.policy().paused && task.activeAttemptId === attempt.id && task.generation === request.generation,
       'COST_OPTIONAL_STALE', '确认时任务或调度状态已变化，请核对后重试。');
-    assert(validGoalCostBound(bound, bound?.route), 'COST_OPTIONAL_STALE', '当前实际执行上界无法核实，本轮未延期。');
+    assert(validGoalCostBound(bound, bound?.route) || validOwnerCostEstimate(bound, bound?.route, company.store.get('goalCostBudgets', goal.id)),
+      'COST_OPTIONAL_STALE', task.costBudgetHold?.bound?.kind === 'owner-estimate' ?
+        '当前执行估算无法核实，本轮未延期。' : '当前执行费用上界无法核实，本轮未延期。');
     resolution = confirmableScope(company, { ...request, id: goal.id }, executor);
   } catch (error) {
     if (!['COST_OPTIONAL_STALE', 'COST_OPTIONAL_PENDING', 'COST_OPTIONAL_SCOPE', 'GOAL_CLOSED', 'GOAL_PAUSED'].includes(error.code)) throw error;
@@ -177,7 +181,7 @@ export function finishOptionalDeferral(company, goal, task, attempt, executor, b
     return;
   }
   const { plan, budget, scope, selected } = resolution;
-  const current = assessOptionalDispatch(company, goal, budget, task, bound, executor);
+  const current = assessOptionalDispatch(company, goal, budget, task, bound, planCostSource);
   if (current?.reasonCode !== 'shortfall') {
     const reason = current ? current.reason : '当前报价已有足够余量。可继续正常派发，本轮未延期。';
     store.put('goals', { ...goal, costBudgetDeferralRequest: { ...request, status: 'not-applied', result: reason, finishedAt: now() } });

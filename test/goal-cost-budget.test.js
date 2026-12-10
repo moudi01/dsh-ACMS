@@ -486,6 +486,133 @@ async function approveForecastPlan(f, target) {
   return scopedCommand(f, 'plan.approval.decide', planDecision(plan, 'approve', 'Approve the fixed-price scope'), 'approve-forecast');
 }
 
+for (const scenario of ['automatic', 'owner-gate', 'price-changed', 'bill-too-high']) {
+  test('a late planning receipt rechecks the original automatic dispatch gate for ' + scenario, async t => {
+    const f = await fixture(t, input => input.task.kind === 'plan' ? budgetedProposal() : defaultSimulation(input));
+    if (scenario === 'owner-gate') f.command('project.save', { id: f.project.id, planApproval: true });
+    const target = goal(f, '0.000080', { plan: true, bestEffortEstimateUsd: '0.000006' });
+    const priced = fixedCostAdapter(f, { quoteFor: task => task.kind === 'plan' ? null : '4',
+      amountFor: task => task.kind === 'plan' ? null : '1' });
+    priced.adapter.bestEffortCost = { ...priced.adapter.taskCost, id: 'fixture-unbounded' };
+    planEstimates(priced);
+    f.engine.adapter = priced.adapter;
+    await f.start();
+    const plan = await proposalFor(f, target);
+    const row = f.store.require('goalCostAttempts', plan.attemptId);
+    assert.equal(plan.costPlan.status, 'fits');
+    assert.equal(plan.approvalStatus, 'pending');
+    assert.equal(f.store.tasksForGoal(target.id).filter(task => task.kind === 'work').length, 0);
+    if (scenario === 'price-changed') priced.adapter.taskCost.estimatePlan = () => null;
+    priced.save('cost-', row.id, receipt(row, scenario === 'bill-too-high' ? '79' : '2'));
+    f.engine.nextCostReceiptCheck = 0;
+    f.engine.kick();
+    await until(() => f.store.require('goalCostAttempts', row.id).status === 'settled');
+    const root = () => f.store.require('tasks', plan.taskId);
+    if (scenario === 'automatic') {
+      await until(() => f.store.require('plans', plan.id).costRelease?.kind === 'automatic');
+      assert.equal(f.store.tasksForGoal(target.id).filter(task => task.kind === 'work').length, 3);
+    } else {
+      await until(() => !root().blocker?.awaitingPlanningBill);
+      assert.equal(root().status, 'blocked');
+      assert.equal(f.store.require('plans', plan.id).approvalStatus, 'pending');
+      assert.deepEqual(priced.calls, [root().id]);
+      if (scenario === 'price-changed') assert.match(root().blocker.reason, /估算已变化/);
+      if (scenario === 'bill-too-high') assert.match(root().blocker.reason, /余额无法覆盖/);
+    }
+  });
+}
+
+for (const action of ['reject', 'revise', 'cancel']) {
+  test('owner ' + action + ' withdraws an automatic plan release without releasing the planning bill', async t => {
+    const f = await fixture(t, input => input.task.kind === 'plan' ? budgetedProposal() : defaultSimulation(input));
+    const target = goal(f, '0.000080', { plan: true, bestEffortEstimateUsd: '0.000006' });
+    const priced = fixedCostAdapter(f, { quoteFor: () => null, amountFor: () => null });
+    priced.adapter.bestEffortCost = { ...priced.adapter.taskCost, id: 'fixture-unbounded' };
+    f.engine.adapter = priced.adapter;
+    await f.start();
+    const plan = await proposalFor(f, target);
+    const root = () => f.store.require('tasks', plan.taskId);
+    assert.equal(root().blocker.awaitingPlanningBill, plan.attemptId);
+    if (action === 'cancel') await scopedCommand(f, 'goal.cancel', { id: target.id }, 'cancel-before-planning-receipt');
+    else await scopedCommand(f, 'plan.approval.decide', planDecision(plan, action, 'Change proposed scope'), action + '-before-receipt');
+    if (action === 'revise') f.command('goal.pause', { id: target.id, afterCurrent: true });
+    const status = { reject: 'rejected', revise: 'returned', cancel: 'superseded' }[action];
+    assert.equal(f.store.require('plans', plan.id).approvalStatus, status);
+    assert.equal(root().blocker?.awaitingPlanningBill, undefined);
+    if (action === 'reject') assert.equal(root().blocker.planId, plan.id);
+    assert.equal(budget(f.store, target.id).reservedMicros, '80');
+    const row = f.store.require('goalCostAttempts', plan.attemptId);
+    priced.save('cost-', row.id, receipt(row, '2'));
+    f.engine.nextCostReceiptCheck = 0;
+    f.engine.kick();
+    await until(() => f.store.require('goalCostAttempts', row.id).status === 'settled');
+    assert.deepEqual(f.store.settledPlanningBills(), []);
+    assert.equal(budget(f.store, target.id).reservedMicros, '0');
+    assert.equal(budget(f.store, target.id).settledMicros, '2');
+    assert.equal(f.store.require('plans', plan.id).approvalStatus, status);
+    assert.deepEqual(priced.calls, [plan.taskId]);
+    assert.equal(f.store.tasksForGoal(target.id).filter(task => task.kind === 'work').length, 0);
+    if (action === 'reject') {
+      const revised = await scopedCommand(f, 'plan.approval.decide', planDecision(plan, 'revise', 'Replan the rejected scope'), 'revise-after-reject');
+      assert.equal(revised.revisionRequest.action, 'revise');
+    }
+  });
+}
+
+test('a trusted plan estimate covers optional best-effort work and its late receipt survives restart', async t => {
+  const f = await fixture(t, input => input.task.kind === 'plan' ? budgetedProposal() : defaultSimulation(input));
+  const target = goal(f, '0.000080', { plan: true, bestEffortEstimateUsd: '0.000006' });
+  const holdResult = Promise.withResolvers();
+  const priced = fixedCostAdapter(f, { quoteFor: task => task.title === 'bonus' ? null : '4',
+    amountFor: task => task.title === 'bonus' ? null : '2', beforeResult: ({ task }) => task.title === 'bonus' ? holdResult.promise : null });
+  const fallback = { ...priced.adapter.taskCost, id: 'fixture-unbounded' };
+  priced.adapter.bestEffortCost = fallback;
+  planEstimates(priced);
+  f.engine.adapter = priced.adapter;
+  await f.start();
+  const plan = await proposalFor(f, target);
+  assert.equal(plan.costPlan.estimate.executorId, priced.adapter.taskCost.id);
+  const bonus = await until(() => f.store.tasksForGoal(target.id).find(task => task.title === 'bonus'));
+  try {
+    await until(() => priced.calls.includes(bonus.id), undefined, taskWaitDiagnostics(f, bonus.id));
+    const row = rows(f.store).find(row => row.taskId === bonus.id);
+    const bill = { id: target.id, attemptId: row.id, authorizationId: row.authorizationId, receiptId: 'invoice', actualUsd: '0' };
+    assert.equal(row.kind, 'best-effort');
+    assert.equal(row.upperMicros, undefined);
+    assert.equal((await scopedCommand(f, 'goal.cost_budget.reconcile', bill, 'premature-owner-bill', 409)).code, 'COST_CLEANUP_PENDING');
+    f.command('goal.cost_budget.extend', { id: target.id, additionalCostUsd: '0.000001' });
+    assert.equal(f.company.snapshot().goals.find(goal => goal.id === target.id).costBudget.availableMicros, '0');
+    const report = await scopedForecast(f, target.id);
+    assert.ok(report.reasons.includes('best-effort-unsettled'));
+    assert.equal(report.completionMicros, null);
+    assert.ok(BigInt(report.coveredMicros) < BigInt(row.reservedMicros));
+  } finally { holdResult.resolve(); }
+  await until(() => budget(f.store, target.id).bestEffortAttempt?.status === 'awaiting-receipt');
+  f.command('goal.pause', { id: target.id, afterCurrent: true });
+  await f.engine.stop();
+  const row = rows(f.store).find(row => row.taskId === bonus.id);
+  const before = budget(f.store, target.id);
+  const reopened = new Store(f.store.filename), company = new Company(reopened);
+  const engine = new Engine(company, priced.adapter, new WorkspaceManager(f.dataDir, company), { intervalMs: 20 });
+  try {
+    const priorCalls = [...priced.calls];
+    priced.save('cost-', row.id, receipt(row, '1', { authorizationId: 'wrong' }));
+    await engine.start();
+    assert.equal(budget(reopened, target.id).reservedMicros, row.reservedMicros);
+    priced.save('cost-', row.id, receipt(row, '7'));
+    engine.nextCostReceiptCheck = 0;
+    engine.kick();
+    await until(() => !budget(reopened, target.id).bestEffortAttempt);
+    assert.equal(budget(reopened, target.id).settledMicros, String(BigInt(before.settledMicros) + 7n));
+    assert.equal(budget(reopened, target.id).reportedAttempts, before.reportedAttempts + 1);
+    priced.save('cost-', row.id, receipt(row, '4'));
+    engine.nextCostReceiptCheck = 0;
+    await engine.tick();
+    assert.equal(reopened.require('goalCostAttempts', row.id).amountMicros, '7');
+    assert.deepEqual(priced.calls, priorCalls);
+  } finally { await engine.stop(); reopened.close(); }
+});
+
 test('completion forecast combines concurrent caps, zero estimates and trusted receipts without double counting', async t => {
   const f = await fixture(t, input => input.task.kind === 'plan' ? budgetedProposal({ allRequired: true }) : defaultSimulation(input));
   f.command('project.save', { id: f.project.id, planApproval: true });

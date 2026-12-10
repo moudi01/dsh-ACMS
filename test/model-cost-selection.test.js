@@ -76,6 +76,63 @@ const reviewCostArgs = source => ({ id: source.id, costRouting: true, expectedDe
   artifactHash: source.artifactHash ?? null, generation: source.deliveryGeneration ?? 1, contractVersion: source.goalContractVersion ?? 1,
 } });
 
+test('owner-budgeted native planning and work serialize unknown charges and retain authorized model choices', async t => {
+  const f = await fixture(t);
+  const native = fakeNative(f, { activation: (_request, n) => n === 1 ? { stopReason: 'completed', structured: {
+    outcome: 'planned', summary: 'Create one offline document', minimumOutcome: 'One document', nonGoals: [],
+    rationale: 'The document meets the whole contract',
+    tasks: [{ key: 'doc', title: 'Write document', description: 'Deliver a file', acceptance: 'File exists', dependencies: [],
+      importance: 'required', modelBasis: 'Isolated native editing' }],
+    costPlan: { acceptanceBasis: 'Verify document', reworkBasis: 'Correct once' },
+  } } : null });
+  await saveRates(f);
+  const goal = await ownerCommand(f, 'goal.create', { projectId: f.project.id, templateId: f.template.id,
+    title: 'Native budget', description: 'Deliver a document', acceptance: 'File exists', costLimitUsd: '0.000100',
+    bestEffortEstimateUsd: '0.000010', compareCostRoutes: true });
+  const budget = () => f.store.require('goalCostBudgets', goal.id);
+  const planner = f.store.tasksForGoal(goal.id).find(item => item.kind === 'plan');
+  await f.start();
+  await until(() => budget().bestEffortAttempt?.status === 'awaiting-receipt', undefined, taskWaitDiagnostics(f, planner.id));
+  const plan = f.store.list('plans').find(plan => plan.goalId === goal.id);
+  assert.equal(plan.approvalStatus, 'pending');
+  assert.equal(plan.costPlan.estimate.source, 'owner');
+  assert.deepEqual(plan.costPlan.estimate.tasks.map(row => row.estimate.route), [null]);
+  assert.equal(plan.costPlan.minimumMicros, '20');
+  const approval = { planId: plan.id, fingerprint: plan.fingerprint, generation: plan.generation, goalContractVersion: plan.goalContractVersion,
+    action: 'approve', reason: 'Accept the reconciled plan' };
+  const plannerHold = budget().bestEffortAttempt;
+  assert.equal(plannerHold.reservedMicros, '100');
+  assert.equal(budget().settledMicros, '0');
+  await ownerCommand(f, 'goal.cost_budget.extend', { id: goal.id, additionalCostUsd: '0.000010' });
+  assert.equal((await ownerCommand(f, 'plan.approval.decide', approval, 409)).code, 'COST_PLAN_LIMIT');
+  const bill = { id: goal.id, attemptId: plannerHold.id, authorizationId: plannerHold.authorizationId, actualUsd: '0.000012', receiptId: 'local-planning-invoice' };
+  assert.throws(() => f.command('goal.cost_budget.reconcile', bill, SYSTEM), { code: 'OWNER_REQUIRED' });
+  assert.equal((await ownerCommand(f, 'goal.cost_budget.reconcile', { ...bill, authorizationId: 'different' }, 409)).code, 'COST_AUTHORIZATION_STALE');
+  await ownerCommand(f, 'goal.pause', { id: goal.id, afterCurrent: true });
+  await ownerCommand(f, 'goal.cost_budget.reconcile', bill);
+  await ownerCommand(f, 'goal.cost_budget.reconcile', bill);
+  assert.equal((await ownerCommand(f, 'goal.cost_budget.reconcile', { ...bill, actualUsd: '0' }, 409)).code, 'CONFLICT');
+  assert.equal(f.store.tasksForGoal(goal.id).filter(item => item.kind === 'work').length, 0);
+  await ownerCommand(f, 'goal.resume', { id: goal.id });
+  const task = await until(() => f.store.tasksForGoal(goal.id).find(item => item.kind === 'work'));
+  assert.equal(f.store.require('plans', plan.id).costRelease.kind, 'automatic');
+  await finish(f, task);
+  await until(() => budget().bestEffortAttempt?.status === 'awaiting-receipt');
+  const workHold = budget().bestEffortAttempt;
+  assert.equal(workHold.reservedMicros, '98');
+  assert.equal(workHold.route.model, economy);
+  assert.equal(selectedAttempt(f, task).selection.costComparison.authorization, 'goal-cost-budget');
+  assert.deepEqual(native.calls.map(call => call.options.model), [premium, economy]);
+  assert.deepEqual(native.probes, []);
+  await ownerCommand(f, 'goal.cost_budget.reconcile', { ...bill, attemptId: workHold.id, authorizationId: workHold.authorizationId,
+    actualUsd: '0.000120', receiptId: 'local-delivery-invoice' });
+  assert.equal(budget().settledMicros, '132');
+  assert.equal(budget().ownerSettledAttempts, 2);
+  assert.equal(budget().reportedAttempts, 0);
+  assert.equal(budget().reservedAttempts, 0);
+  assert.equal(budget().breach, null);
+});
+
 test('owner opt-in compares native rates through normal dispatch and disablement preserves attempt history', async t => {
   const f = await fixture(t);
   const native = fakeNative(f);
@@ -109,6 +166,37 @@ test('owner opt-in compares native rates through normal dispatch and disablement
   assert.deepEqual(selectedAttempt(f, opted), priced);
   assert.deepEqual(native.probes, []);
 });
+
+for (const phase of ['before-handoff', 'after-handoff']) {
+  test('best-effort native startup keeps precisely the exposure at ' + phase, async t => {
+    const f = await fixture(t);
+    const fail = () => { throw new Error('Offline startup fixture'); };
+    const native = fakeNative(f, phase === 'before-handoff' ? { beforeDetails: fail } : { activation: fail });
+    f.command('policy.update', { patch: { maxAttempts: 1 } });
+    const goal = await ownerCommand(f, 'goal.create', { projectId: f.project.id, templateId: f.template.id, plan: false,
+      title: 'Startup accounting', description: 'Check startup', acceptance: 'Call observed', costLimitUsd: '0.000010',
+      bestEffortEstimateUsd: '0.000002' });
+    const task = f.task({ goalId: goal.id });
+    await f.start();
+    const ledger = () => f.store.require('goalCostBudgets', goal.id);
+    if (phase === 'before-handoff') {
+      await until(() => ledger().settledAttempts === 1, undefined, taskWaitDiagnostics(f, task.id));
+      assert.equal(native.calls.length, 0);
+      assert.equal(ledger().reservedMicros, '0');
+      assert.equal(ledger().reportedAttempts, 0);
+      const [row] = f.store.goalCostAttemptRows(goal.id);
+      assert.equal(row.source, 'host-no-dispatch');
+    } else {
+      await until(() => f.store.require('tasks', task.id).status === 'reconciling', undefined, taskWaitDiagnostics(f, task.id));
+      const hold = ledger().bestEffortAttempt;
+      assert.equal(native.calls.length, 1);
+      assert.equal(ledger().settledAttempts, 0);
+      assert.equal(ledger().reservedMicros, '10');
+      const bill = { id: goal.id, attemptId: hold.id, authorizationId: hold.authorizationId, actualUsd: '0', receiptId: 'startup fixture' };
+      assert.equal((await ownerCommand(f, 'goal.cost_budget.reconcile', bill, 409)).code, 'COST_CLEANUP_PENDING');
+    }
+  });
+}
 
 test('a manually requested task review compares explicitly scoped rates in its own workspace and context', async t => {
   const f = await fixture(t);
