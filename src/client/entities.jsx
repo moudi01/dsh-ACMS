@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { api } from './api.js';
+import { GithubPanel } from './github.jsx';
 import { ActionButton, CollapsibleText, Field } from './components.jsx';
 import { entityDeletionReason, entityTasks } from '../core/entity-actions.js';
 import { goalContractCapacityMessage, OPTIONAL_COST_WAIT } from '../core/task-actions.js';
@@ -607,6 +608,8 @@ export function EntityDrawer({ kind, entity, data, close, navigate, open, chat, 
   const project = kind === 'goal' ? data.projects.find(p => p.id === entity.projectId) : null;
   return <div className="acms-drawer-shade" onClick={e => { if (e.target === e.currentTarget) close(); }}><aside className="acms-drawer" aria-label={`${entityLabels[kind]}详情`}><header><span>{entityLabels[kind]}详情</span><button aria-label="关闭详情" onClick={close}>×</button></header><h2>{entity.title ?? entity.name}</h2>{kind === 'goal' && <p className="acms-sectionnote">优先级：{Number.isInteger(entity.priority) ? entity.priority : 50}（0–100；只影响后续跨目标派发顺序）</p>}{project && <button className="text" onClick={() => navigate('project', project.id)}>所属项目：{project.name}</button>}<CollapsibleText text={entity.description} lines={3} label="说明" />{entity.repoRoot && <p><code>{entity.repoRoot}</code></p>}{entity.acceptance && <section><h3>验收标准</h3><CollapsibleText text={entity.acceptance} lines={3} label="验收标准" /></section>}<div className="acms-actions wrap"><button onClick={() => open(kind === 'goal' ? 'goalEdit' : kind, entity)}>编辑{entityLabels[kind]}</button><ActionButton className="danger" reason={entityDeletionReason(kind, entity, data)} onClick={() => open('deleteEntity', { ...entity, entityKind: kind })}>删除{entityLabels[kind]}</ActionButton></div>
     {kind === 'agent' && chat && <button className="primary" onClick={() => chat(entity.id)}>与智能体对话</button>}
+    {(kind === 'project' && entity.mode === 'git' || kind === 'goal' && project && entity.source?.kind === 'github') &&
+      <GithubPanel key={entity.id} project={project ?? entity} goal={kind === 'goal' ? entity : null} templates={data.templates ?? []} navigate={navigate} open={open} />}
     {kind === 'goal' && entity.planApproval && act && <GoalPlanApproval goal={entity} data={data} act={act} busy={busy} />}
     {kind === 'goal' && act && <><GoalControls goal={entity} companyPaused={data.policy.paused} act={act} open={open} busy={busy} /><GoalRuntimeBudget goal={entity} data={data} open={open} busy={busy} runtimeNow={runtimeNow} /><GoalCostBudget key={entity.id} goal={entity} tasks={tasks} act={act} busy={busy} /><GoalAttemptUsage key={entity.id} goalId={entity.id} tasks={tasks} /><GoalReviewState goal={entity} approvals={(data.deliveryApprovals ?? []).filter(record => record.goalId === entity.id).reverse()} deliveryRepository={project?.deliveryRepository} taskCount={tasks.length} taskLimit={data.policy.maxTasksPerGoal} act={act} busy={busy} /></>}
     {goals.length > 0 && <section><h3>所属目标</h3>{goals.map(g => <button className="acms-entity-link" key={g.id} onClick={() => navigate('goal', g.id)}>{g.title} →</button>)}</section>}

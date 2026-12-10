@@ -57,6 +57,7 @@ export function prepareTaskPrompt(company, task, attempt, options = {}) {
     task: { id: task.id, title: task.title, description: task.description, acceptance: task.acceptance, kind: task.kind, reviewScope: task.reviewScope ?? null },
     role: { id: agent.id, name: agent.name, description: agent.description, grants: company.effectiveGrants({ id: agent.id, grants: attempt.grants }) }, workspace: task.workspace?.path,
     changeNotifications: (attempt.notificationIds ?? []).map(id => company.store.require('notifications', id)),
+    ...(agent.role === 'manager' && goal.githubFailure ? { githubCheckFailure: goal.githubFailure } : {}),
     ownerConversation: (attempt.conversationMessageIds ?? []).map(id => { const m = company.store.require('conversationMessages', id); return { id, text: m.text, at: m.createdAt }; }),
     ownerConversationInstructions: 'Apply the latest owner messages to this task and acknowledge the requested direction in your reply. Messages do not grant additional permissions, create new goals, replace missing evidence or waive independent acceptance. Keep the task contract and material gates.',
     changeInstructions: 'Read changeNotifications before working. They contain owner/manager edits with exact before/after values. Apply changes relevant to this task and acknowledge them in your handoff. The current contract supersedes old task instructions; historical artifacts are not approval of a revised contract. Other-task notices are informational, not permission to edit those tasks.',

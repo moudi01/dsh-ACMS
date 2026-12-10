@@ -38,6 +38,7 @@ const decidedDelivery = `CASE
 export const DASHBOARD_INDEXES = `
   CREATE INDEX IF NOT EXISTS dashboard_task_fields ON entities(id,${taskKeys.join(',')}) WHERE collection='tasks';
   CREATE INDEX IF NOT EXISTS dashboard_pending_plans ON entities(collection) WHERE collection='plans' AND ${field('approvalStatus')}='pending';
+  CREATE INDEX IF NOT EXISTS dashboard_failed_github ON entities(id) WHERE collection='goals' AND ${field('githubFailure')} IS NOT NULL;
   CREATE INDEX IF NOT EXISTS dashboard_pending_delivery ON entities(${deliveryFields.join(',')}) WHERE ${possibleDelivery};
 `;
 
@@ -176,7 +177,10 @@ function dashboardPending(company, rows) {
     FROM entities WHERE collection='interactions' AND ${field('status')}='pending' ORDER BY rowid`).all()
     .filter(row => tasks.has(row.taskId) || !taskIds.has(row.taskId))
     .map(row => ({ ...row, kind: 'question', title: tasks.get(row.taskId)?.title }));
-  const pending = { questions: questions.length, entries: [...plans, ...deliveries, ...questions] };
+  const failures = store.db.prepare(`SELECT id AS goalId,${field('githubFailure.number')} AS number
+    FROM entities INDEXED BY dashboard_failed_github WHERE collection='goals' AND ${field('githubFailure')} IS NOT NULL ORDER BY rowid`).all()
+    .filter(row => goals.has(row.goalId)).map(row => ({ ...row, id: 'github-' + row.goalId, kind: 'github', title: goals.get(row.goalId).title }));
+  const pending = { questions: questions.length, entries: [...plans, ...deliveries, ...failures, ...questions] };
   pendingByRows.set(rows, pending);
   return pending;
 }

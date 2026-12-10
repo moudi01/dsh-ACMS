@@ -67,6 +67,14 @@ export function createRoutes(runtime) {
     dataDir: runtime.dataDir,
   } });
   const handlers = {
+    '/api/acms/github': async request => {
+      assert(runtime.github, 'GITHUB_CONFIG', '宿主未启用 GitHub 联动。');
+      if (request.method === 'GET') {
+        const query = new URL(request.url).searchParams;
+        return json(runtime.github.view(query.get('projectId'), query.get('goalId')));
+      }
+      return json(await runtime.github.execute(await body(request), request.signal));
+    },
     '/api/acms/conversation': async request => {
       assert(runtime.conversations, 'CHAT_UNAVAILABLE', '会话服务未加载，请等待插件更新');
       if (request.method === 'GET') { const query = new URL(request.url).searchParams; return json(await runtime.conversations.view(query.get('id'), query.get('before'))); }
@@ -240,17 +248,19 @@ export function createRoutes(runtime) {
       } });
     },
   };
-  return Object.entries(handlers).map(([path, handler]) => ({ path, methods: path === '/api/acms/conversation' ? ['GET', 'POST'] : ['/api/acms/command', '/api/acms/model-details', '/api/acms/model-check', '/api/acms/pairing', '/api/acms/composition/archive', '/api/acms/composition/merge-preview', '/api/acms/artifact-links'].includes(path) ? ['POST'] : ['GET'], requestBody: 'buffered', fetch: async request => {
+  return Object.entries(handlers).map(([path, handler]) => ({ path, methods: ['/api/acms/conversation','/api/acms/github'].includes(path) ? ['GET', 'POST'] : ['/api/acms/command', '/api/acms/model-details', '/api/acms/model-check', '/api/acms/pairing', '/api/acms/composition/archive', '/api/acms/composition/merge-preview', '/api/acms/artifact-links'].includes(path) ? ['POST'] : ['GET'], requestBody: 'buffered', fetch: async request => {
     try { return await handler(request); } catch (e) {
-      const status = e.code === 'ARTIFACT_TOO_LARGE' ? 413 : e.code === 'ARTIFACT_MISSING' ? 410 : ['NOT_FOUND'].includes(e.code) ? 404
+      const status = e.code === 'GITHUB_HTTP' ? e.details.status : e.code === 'GITHUB_UNAVAILABLE' ? 503 :
+        e.code === 'ARTIFACT_TOO_LARGE' ? 413 : e.code === 'ARTIFACT_MISSING' ? 410 : ['NOT_FOUND'].includes(e.code) ? 404
         : ['ARTIFACT_CORRUPT', 'CONFLICT', 'IDEMPOTENCY_CONFLICT', 'ACTIVE_LIMIT', 'REVIEW_CLEANUP_PENDING', 'STALE_COMPOSITION', 'COMPOSITE_NOT_VERIFIED',
           'CANDIDATE_NOT_READY', 'STALE_CANDIDATE_CONFIRMATION', 'TARGET_CHANGED', 'TARGET_BASE_CHANGED',
           'PLAN_APPROVAL_REQUIRED', 'STALE_PLAN_APPROVAL', 'PLAN_CLEANUP_PENDING', 'PLAN_CONFLICT',
           'DELIVERY_APPROVAL_REQUIRED', 'DELIVERY_REVISION_REQUIRED', 'DELIVERY_APPROVAL_PROJECT',
           'COST_BUDGET_DISABLED', 'COST_CONTRACT_BREACH', 'COST_PLAN_ESTIMATE_REQUIRED', 'COST_PLAN_ESTIMATE_STALE', 'COST_CLEANUP_PENDING', 'COST_AUTHORIZATION_STALE',
           'COST_PLAN_LIMIT', 'COST_PLAN_UNSCOPED_WORK', 'COST_OPTIONAL_STALE', 'COST_OPTIONAL_PENDING', 'COST_OPTIONAL_SCOPE',
-          'TARGET_BRANCH_EXISTS', 'TARGET_REF_UNSUPPORTED', 'BARE_TARGET_BUSY', 'BARE_TARGET_CHANGED'].includes(e.code) ? 409
-          : ['FORBIDDEN', 'OWNER_REQUIRED', 'SCOPE_DENIED', 'PROJECT_PATH_DENIED'].includes(e.code) ? 403 : 400;
+          'TARGET_BRANCH_EXISTS', 'TARGET_REF_UNSUPPORTED', 'BARE_TARGET_BUSY', 'BARE_TARGET_CHANGED',
+          'GITHUB_BUSY','GITHUB_PR_CHANGED','GITHUB_BASE_CHANGED','GITHUB_COMMENT_UNCERTAIN'].includes(e.code) ? 409
+          : ['FORBIDDEN', 'OWNER_REQUIRED', 'SCOPE_DENIED', 'PROJECT_PATH_DENIED','GITHUB_PERMISSION','GITHUB_SCOPE'].includes(e.code) ? 403 : 400;
       return json({ ok: false, error: { code: e.code ?? 'INVALID_REQUEST', message: e.message, details: e.details ?? {} } }, status);
     }
   } }));

@@ -43,7 +43,7 @@ export function candidateMergeMatches(company, goal, request, allowDraining = fa
       (!candidateMergeActive(request) || approvedDelivery(company, goal, request))));
 }
 
-function approvedDelivery(company, goal, request) {
+export function approvedDelivery(company, goal, request) {
   const approval = company.store.get('deliveryApprovals', request.id);
   return approval?.action === 'approve' && approval.goalId === goal.id && approval.by?.kind === 'owner' &&
     !!approval.subject && digest(approval.subject) === approval.fingerprint &&
