@@ -13,7 +13,7 @@ export async function publishGithubTree({ candidate, dataDir, api, base, maxByte
   const temporary = await fs.mkdtemp(path.join(root, 'github-candidate-'));
   try {
     const checkout = path.join(temporary, 'checkout');
-    const entries = await checkoutComposition(candidate, checkout, temporary, root, run, signal);
+    const entries = await checkoutComposition(candidate, checkout, temporary, dataDir, run, signal);
     const old = await api('/git/commits/' + base);
     assert(old.sha === base && /^[0-9a-f]{40}$/.test(old.tree?.sha), 'GITHUB_BASE_CHANGED', '无法核对目标分支的 Git 基线。');
     const baseTree = await api('/git/trees/' + old.tree.sha + '?recursive=1');

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { readFile, writeFile, unlink } from 'node:fs/promises';
+import { readFile, realpath, writeFile, unlink } from 'node:fs/promises';
 import { fixture, gitProject, until } from './helpers.js';
 import { simulateFixtureCleanup } from './fixture-trace.js';
 import { GithubFixture } from './github-fixture.js';
@@ -22,6 +22,15 @@ async function setup(t, options = {}) {
     await unlink(path.join(task.workspace.path, 'obsolete.txt'));
     return { outcome: 'completed', summary: 'Local fixture', artifacts: [{ path: 'delivery.bin' }] };
   });
+  // Hosted Windows TEMP can have an 8.3 spelling. Use an equivalent casing
+  // locally so every Windows run exercises a configured path unlike realpath.
+  if (process.platform === 'win32') {
+    const alias = path.join(f.root, 'DATA');
+    assert.equal(await realpath(alias), await realpath(f.dataDir));
+    assert.notEqual(alias, await realpath(alias));
+    f.dataDir = alias;
+    f.workspaces.dataDir = alias;
+  }
   await writeFile(path.join(f.source, 'obsolete.txt'), 'remove');
   const base = (await gitProject(f, [{ id: 'verify', command: process.execPath, args: ['-e','process.exit(0)'] }])).trim();
   const project = f.command('project.save', { id: f.project.id, autoMerge: false, ...options.project });
