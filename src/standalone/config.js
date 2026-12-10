@@ -4,7 +4,7 @@ import { closeSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, read
 import { randomUUID } from 'node:crypto';
 import { Store } from '../core/store.js';
 import { Company } from '../core/domain.js';
-import { assert, digest, OWNER } from '../core/util.js';
+import { AcmsError, assert, digest, OWNER } from '../core/util.js';
 
 export const capability = 'workspace.file-sha256';
 const supported = ['win32', 'linux'];
@@ -12,6 +12,16 @@ const relativeTo = (root, candidate) => {
   const rel = path.relative(root, candidate);
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 };
+
+// Resolve existing ancestors before creating anything, including an 8.3 spelling of an ancestor.
+function prospectivePath(value) {
+  try { return realpathSync.native(value); }
+  catch (error) {
+    const parent = path.dirname(value);
+    if (error.code !== 'ENOENT' || parent === value) throw error;
+    return path.join(prospectivePath(parent), path.basename(value));
+  }
+}
 
 export function openInstallation(configFile, initialize = false) {
   assert(supported.includes(process.platform), 'PLATFORM', 'Standalone supports Linux and Windows.');
@@ -23,16 +33,21 @@ export function openInstallation(configFile, initialize = false) {
     !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(input.inputFile), 'CONFIG', 'inputFile must be a portable top-level file name.');
   const nodeId = input.nodeId ?? 'local-sha256';
   assert(typeof nodeId === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(nodeId), 'CONFIG', 'Invalid nodeId.');
-  const projectRoot = realpathSync(input.projectRoot);
-  assert(lstatSync(projectRoot).isDirectory() && !relativeTo(projectRoot, path.resolve(input.dataDir)), 'CONFIG', 'Use separate project and private data directories.');
+  const projectRoot = realpathSync.native(input.projectRoot), destination = prospectivePath(path.resolve(input.dataDir));
+  assert(lstatSync(projectRoot).isDirectory() && !relativeTo(projectRoot, destination) && !relativeTo(destination, projectRoot),
+    'CONFIG', 'Use separate project and private data directories.');
   assert(projectRoot.length <= 4096, 'CONFIG', 'Project path exceeds the project contract limit.');
-  if (initialize) mkdirSync(input.dataDir, { mode: 0o700, recursive: true });
-  const dataDir = realpathSync(input.dataDir), directory = lstatSync(dataDir);
+  if (initialize) mkdirSync(destination, { mode: 0o700, recursive: true });
+  const dataDir = realpathSync.native(input.dataDir), directory = lstatSync(dataDir);
   assert(directory.isDirectory() && !relativeTo(dataDir, projectRoot) && !relativeTo(projectRoot, dataDir), 'CONFIG', 'Project and data directories must be separate.');
   if (process.platform === 'linux') assert((directory.mode & 0o077) === 0 && directory.uid === process.getuid(), 'CONFIG', 'Use a private data directory owned by this user (0700).');
   const config = { dataDir, projectRoot, inputFile: input.inputFile, nodeId };
   const filename = path.join(dataDir, 'company.db');
-  const marker = initializationMarker(dataDir);
+  let marker = initializationMarker(dataDir);
+  if (process.platform === 'win32' && !stat(marker)) {
+    const legacy = initializationMarker(realpathSync(input.dataDir));
+    if (stat(legacy)?.isDirectory()) marker = legacy;
+  }
   const anchor = stat(path.join(marker, 'database.anchor')), dbFile = stat(filename);
   if (anchor && dbFile) assert(sameFile(anchor, dbFile), 'CONFIG', 'The database no longer matches its initialization identity.');
   if (!initialized(filename)) {
@@ -42,8 +57,18 @@ export function openInstallation(configFile, initialize = false) {
   const store = new Store(filename, { requireWorktreeReady: true });
   try {
     const installation = store.require('standaloneConfig', 'installation');
-    assert(installation.configHash === digest(config), 'CONFIG', 'Config does not match this installation.');
-    return { config, store, installation };
+    if (installation.configHash === digest(config)) return { config, store, installation };
+    // Older Windows hosts hashed and persisted the spelling returned by non-native realpathSync.
+    // Keep its original workspace paths and token, but independently verify both physical roots and the full old hash.
+    if (process.platform === 'win32') {
+      const tokenDir = path.dirname(installation.tokenFile);
+      const journaled = path.basename(installation.tokenFile) === 'operator.token' && /^\.acms-init-v1-[0-9a-f]{32}$/.test(path.basename(tokenDir));
+      const savedData = journaled ? path.dirname(tokenDir) : tokenDir;
+      const saved = { ...config, dataDir: savedData, projectRoot: store.require('projects', installation.projectId).repoRoot };
+      if (installation.configHash === digest(saved) && realpathSync.native(savedData) === dataDir &&
+          realpathSync.native(saved.projectRoot) === projectRoot) return { config: saved, store, installation };
+    }
+    throw new AcmsError('CONFIG', 'Config does not match this installation.');
   } catch (error) { store.close(); throw error; }
 }
 
