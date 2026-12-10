@@ -1,4 +1,5 @@
 import { attachmentLimits } from '../core/owner-attachment-limits.js';
+import { bridgeState } from '../core/event-bridge.js';
 import { promises as fs } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { assert, digest, OWNER } from '../core/util.js';
@@ -129,6 +130,7 @@ export function createRoutes(runtime) {
     '/api/acms/task-attempts': async request => json(taskAttemptHistory(company.store, new URL(request.url).searchParams)),
     '/api/acms/evidence': async request => json(panelEvidence(company.store, new URL(request.url).searchParams)),
     '/api/acms/artifact-counts': async request => json(panelArtifactCounts(company.store, new URL(request.url).searchParams)),
+    '/api/acms/event-bridge': async () => json(bridgeState(company.store)),
     '/api/acms/artifact-links': async request => json(panelArtifactLinks(company.store, await body(request))),
     '/api/acms/usage': async request => json(attemptUsageView(company.store, new URL(request.url).searchParams)),
     '/api/acms/usage/summary': async request => json(attemptUsageSummary(company.store, new URL(request.url).searchParams)),

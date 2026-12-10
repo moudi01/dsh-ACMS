@@ -1,4 +1,5 @@
 import test from "node:test";
+import { captureGoalEvents } from "./event-bridge-fixture.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { fixture, until } from "./helpers.js";
@@ -280,18 +281,26 @@ test("owner gate does not dispatch a manager without coordination grants", async
   });
   f.command("agent.save", { id: "manager", grants: ["task.create"] });
   const task = f.task({ title: "Gate permission check" });
+  const subscription = captureGoalEvents(f.company, f.goal, ['decision']);
   await f.start();
   await until(() => f.store.require("tasks", task.id).status === "succeeded", 15000);
   f.command("review.request", { id: task.id });
   const gate = await until(() => f.store.list("tasks").find(x => x.kind === "coordination" && x.origin?.kind === "owner-rework-gate"), 15000);
   const callsBefore = f.adapter.calls.length;
-  f.command("interaction.answer", { id: f.store.list("interactions").find(i => i.taskId === gate.id && i.status === "pending").id, answer: "先用现有授权处理" });
+  const firstQuestion = f.store.list("interactions").find(i => i.taskId === gate.id && i.status === "pending");
+  await subscription.tick();
+  assert.deepEqual(subscription.messages.map(message => [message.type, message.entityId, message.interactionId]),
+    [['review.rework.gate', gate.id, firstQuestion.id]]);
+  f.command("interaction.answer", { id: firstQuestion.id, answer: "先用现有授权处理" });
   // The manager lacks task.retry, so the scheduler must ask again instead of
   // starting a model call that can never be accepted.
   await until(() => f.store.list("interactions").some(i => i.taskId === gate.id && i.status === "pending"), 15000);
   assert.equal(f.adapter.calls.length, callsBefore);
   assert.equal(f.store.list("attempts").some(a => a.kind === "coordination"), false);
   assert.equal(f.store.require("tasks", gate.id).status, "blocked");
+  await subscription.tick(); await subscription.close();
+  assert.equal(subscription.messages[1].type, 'task.blocked');
+  assert.notEqual(subscription.messages[1].interactionId, firstQuestion.id);
   // Granting the permission lets the same gate continue.
   f.command("agent.save", { id: "manager", grants: ["task.create", "task.retry"] });
   f.command("interaction.answer", { id: f.store.list("interactions").find(i => i.taskId === gate.id && i.status === "pending").id, answer: "负责人已恢复授权" });

@@ -1,3 +1,4 @@
+import { EventDeliveries } from './event-bridge.js';
 import path from 'node:path';
 import os from 'node:os';
 import { mkdirSync } from 'node:fs';
@@ -26,12 +27,14 @@ export async function apply(ctx, config = {}) {
   const runtime = { dataDir, company, workspaces, adapter, engine, conversations };
   runtime.reminders = new OwnerReminders(company, { fence: () => engine.fenced(), webOrigin: () => ctx.get?.('webServer')?.getOrigin() });
   runtime.github = new GithubIntegration(runtime, config.githubRepositories);
+  const deliveries = new EventDeliveries(store);
   const agentApi = createAgentApi(runtime, { dataDir });
   let disposed = false;
   async function dispose() {
     if (disposed) return;
     disposed = true;
     await runtime.reminders.close();
+    await deliveries.close();
     await runtime.github.close();
     try { await agentApi.close(); } catch { }
     try { await conversations.close(); } catch { }
@@ -43,6 +46,7 @@ export async function apply(ctx, config = {}) {
     await engine.start();
     runtime.reminders.start();
     await agentApi.start();
+    deliveries.start();
     for (const route of createRoutes(runtime)) ctx.connection.fetch.register(route);
   } catch (error) {
     await dispose();

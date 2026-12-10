@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
+import { captureGoalEvents } from './event-bridge-fixture.js';
 import { fileURLToPath } from 'node:url';
 import { applyBackup, planBackup } from '../scripts/backup.mjs';
 import { restoreBackup } from '../scripts/restore-backup.mjs';
@@ -491,6 +492,7 @@ for (const scenario of ['automatic', 'owner-gate', 'price-changed', 'bill-too-hi
     const f = await fixture(t, input => input.task.kind === 'plan' ? budgetedProposal() : defaultSimulation(input));
     if (scenario === 'owner-gate') f.command('project.save', { id: f.project.id, planApproval: true });
     const target = goal(f, '0.000080', { plan: true, bestEffortEstimateUsd: '0.000006' });
+    const subscription = captureGoalEvents(f.company, target, ['decision']);
     const priced = fixedCostAdapter(f, { quoteFor: task => task.kind === 'plan' ? null : '4',
       amountFor: task => task.kind === 'plan' ? null : '1' });
     priced.adapter.bestEffortCost = { ...priced.adapter.taskCost, id: 'fixture-unbounded' };
@@ -521,6 +523,12 @@ for (const scenario of ['automatic', 'owner-gate', 'price-changed', 'bill-too-hi
       if (scenario === 'price-changed') assert.match(root().blocker.reason, /估算已变化/);
       if (scenario === 'bill-too-high') assert.match(root().blocker.reason, /余额无法覆盖/);
     }
+    for (let i = 0; i < 4; i++) await subscription.tick();
+    await subscription.close();
+    const approvals = subscription.messages.filter(message => message.type.startsWith('plan.approval.'));
+    assert.deepEqual(approvals.map(message => [message.type, message.planId]), scenario === 'automatic' ? [] :
+      [[scenario === 'owner-gate' ? 'plan.approval.proposed' : 'plan.approval.required', plan.id]]);
+    assert.ok(subscription.messages.some(message => message.type === 'goal.cost_budget.awaiting_receipt' && message.attemptId === row.id));
   });
 }
 

@@ -33,6 +33,7 @@ function save(engine, record, patch, event) {
     const saved = engine.store.put('integrations', { ...current, ...patch });
     if (event) engine.store.event(event, record.taskId, {
       integrationId: record.id, generation: saved.generation, phase: saved.phase,
+      ...(event === 'integration.reconciling' ? { enteredReconciliation: current.phase !== 'reconciling' } : {}),
       targetHead: saved.targetHead ?? null, targetRef: saved.targetRef ?? null,
       integratedCommit: saved.integratedCommit ?? null, stopRequested: saved.stopRequested ?? null,
       actualHead: saved.result?.actualHead ?? saved.observed?.actualHead ?? null,

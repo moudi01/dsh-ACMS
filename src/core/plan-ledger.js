@@ -151,7 +151,7 @@ function proposePlan(engine, task, attempt, ordered, facts, manager, output) {
   const waiting = store.put('tasks', { ...current, status: 'blocked', summary: draft.summary,
     blocker: { kind: 'plan-approval', planId: saved.id, ...(awaitingBill ? { awaitingPlanningBill: attempt.id } : {}),
       reason: awaitingBill ? '等待规划账单结算，余额足够时将自动派工。' : blockerReason ?? PLAN_APPROVAL_REQUIRED } });
-  store.event('plan.approval.proposed', task.id, { planId: saved.id, generation: saved.generation,
+  store.event('plan.approval.proposed', task.id, { planId: saved.id, generation: saved.generation, requiresOwner: !automatic,
     goalContractVersion: saved.goalContractVersion, fingerprint, taskCount: proposalTasks.length,
     ...(draft.costPlan ? { costStatus: draft.costPlan.status, minimumMicros: draft.costPlan.minimumMicros } : {}),
     decision: { kind: 'manager-proposal', by: manager.id, basis: saved.rationale || saved.summary } }, manager, { goalId: task.goalId });

@@ -1,4 +1,6 @@
 import { attachmentBytes, assertAttachmentSet, mergeAttachments, saveOwnerAttachments, taskAttachmentRefs } from './owner-attachments.js';
+import { pendingDeliveryApproval } from './panel-dashboard.js';
+import { saveEventRule, saveEventSubscription } from './event-bridge.js';
 import { assert, id, now, text, integer, clone, OWNER, SYSTEM, TERMINAL, digest, packageName } from './util.js';
 import { canReconcileTask, goalContractCapacityMessage, goalTaskCount, integrationPending, reviewCancellation, taskDeletionReason, taskPurgeReason } from './task-actions.js';
 import { isLiveAttempt } from './entity-actions.js';
@@ -87,6 +89,8 @@ export class Company {
     if (!external) this.authorize(actor, name, args);
     return this.store.command(actor, requestId, name, args, () => {
       const methods = {
+        'eventRule.save': () => saveEventRule(this, args, actor),
+        'eventSubscription.save': () => saveEventSubscription(this, args, actor),
         'project.save': () => this.saveProject(args, actor),
         'project.delete': () => deleteEntity(this, 'project', args, actor),
         'project.restore': () => restoreEntity(this, 'project', args, actor),
@@ -474,6 +478,9 @@ export class Company {
         ...(finalReview ? { review: { taskId: finalReview.id, passed: finalReview.passed === true, deliveryHash: finalReview.deliveryHash ?? null } } : {}),
       } : {}),
     }, actor);
+    if (pendingDeliveryApproval(this, saved)) this.store.event('goal.delivery_approval.required', goalId, {
+      contractVersion: saved.completedContractVersion, deliveryHash: saved.completedDeliveryHash, version: saved.composition.version,
+    }, actor, { goalId });
     return saved;
   }
   recheckGoalComposition(args, actor) {

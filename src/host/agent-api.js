@@ -1,3 +1,5 @@
+import { acceptBridgeEvent } from './event-bridge.js';
+import { recordEventFailure } from '../core/event-bridge.js';
 import { contractVersion, deliveryGeneration, taskContractVersion } from '../core/goal-contract.js';
 import http from "node:http";
 import path from "node:path";
@@ -18,6 +20,14 @@ export const MAX_WAIT = 20000;
 
 const EXTERNAL_KEY = { type: "external-key" };
 const REQUEST_SCHEMAS = {
+  BridgeEventRequest: {
+    type: "object", required: ["ruleId", "eventId", "type", "title", "description"],
+    properties: {
+      ruleId: { type: "string", minLength: 1, maxLength: 200 }, eventId: { type: "string", minLength: 1, maxLength: 200 },
+      type: { type: "string", minLength: 1, maxLength: 120 }, title: { type: "string", minLength: 1, maxLength: 300 },
+      description: { type: "string", minLength: 1, maxLength: 20000 },
+    },
+  },
   GoalSubmitRequest: {
     type: "object", required: ["title", "description", "acceptance", "projectId"],
     properties: {
@@ -66,7 +76,7 @@ const REQUEST_SCHEMAS = {
     },
   },
 };
-const OPERATIONS = ["GET /discover", "GET /status", "GET /checkpoint", "GET /projects", "GET /projects/{id}", "GET /goals", "GET /goals/{id}", "GET /tasks", "GET /tasks/{id}", "GET /artifacts/{id}", "GET /reviews", "GET /blockers", "GET /events", "POST /goals", "POST /projects", "POST /interactions/{id}/answer", "POST /tasks/{id}/pause", "POST /tasks/{id}/resume", ...GOAL_CONTROL_COMMANDS.map(command => "POST /goals/{id}/" + command.slice(5))];
+const OPERATIONS = ["POST /bridge/events", "GET /discover", "GET /status", "GET /checkpoint", "GET /projects", "GET /projects/{id}", "GET /goals", "GET /goals/{id}", "GET /tasks", "GET /tasks/{id}", "GET /artifacts/{id}", "GET /reviews", "GET /blockers", "GET /events", "POST /goals", "POST /projects", "POST /interactions/{id}/answer", "POST /tasks/{id}/pause", "POST /tasks/{id}/resume", ...GOAL_CONTROL_COMMANDS.map(command => "POST /goals/{id}/" + command.slice(5))];
 
 function validateExternalKey(value, label = "Idempotency key") {
   assert(typeof value === "string", "INVALID_REQUEST", label + " must be a string");
@@ -398,8 +408,15 @@ async function dispatch(runtime, state, request, context) {
     assert(ifVersion === null || /^[a-f0-9]{64}$/.test(ifVersion), "INVALID_REQUEST", "ifVersion must be a checkpoint version");
     return { value: monitorCheckpoint(runtime, credential, goal, ifVersion) };
   });
+  context.bridgeEvent = rest === "bridge/events" && method === "POST";
   const credential = authenticate(company, request);
   context.credential = credential;
+  if (rest === "bridge/events") {
+    assert(method === "POST", "METHOD_NOT_ALLOWED", "POST required for this endpoint");
+    assertCredentialCommand(credential, "event.submit");
+    const body = await readWriteBody(request, "BridgeEventRequest");
+    return acceptBridgeEvent(runtime, credential, body);
+  }
   const parts = rest === "" ? [] : rest.split("/").map(segment => { try { return decodeURIComponent(segment); } catch { throw new AcmsError("INVALID_REQUEST", "Malformed path segment"); } });
   const read = (handler, command = "status.read") => {
     assert(method === "GET", "METHOD_NOT_ALLOWED", "GET required for this endpoint");
@@ -536,6 +553,10 @@ async function handleRequest(runtime, state, request, response) {
   } catch (error) {
     const busy = asBusyError(error);
     if (busy) error = busy;
+    if (context.bridgeEvent) {
+      try { recordEventFailure(runtime.company.store, context.requestId, context.credential?.id, error instanceof AcmsError ? error.code : 'INTERNAL'); }
+      catch { /* A failing database must still return the original protocol response. */ }
+    }
     if (!(error instanceof AcmsError)) console.error("ACMS agent API internal error", error?.message);
     sendFailure(state, response, context.requestId, error);
   }

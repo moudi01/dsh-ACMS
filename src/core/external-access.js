@@ -1,3 +1,4 @@
+import { refreshCredentialSubscriptions } from './event-bridge.js';
 import { assert, clone, id, now, text } from "./util.js";
 import { assertCredentialActive, credentialView, goalAllowed, GOAL_CONTROL_COMMANDS, newCredentialToken, normalizeExpiry, projectAllowed, sameIdentity, summarizeScope, validateScope } from "./agent-identity.js";
 
@@ -62,7 +63,7 @@ export function submitGoal(company, args, actor, context = {}) {
   const constraints = normalizeConstraints(args.constraints);
   const priority = args.priority === undefined ? 50 : args.priority;
   assert(Number.isSafeInteger(priority) && priority >= 0 && priority <= 100, "INVALID_INPUT", "priority must be an integer between 0 and 100");
-  const source = { kind: "user-agent", principalId: actor.id, onBehalfOf: clone(actor.onBehalfOf), requestId: context.externalKey ?? context.internalRequestId ?? "internal", submittedAt: now(), transport: context.transport ?? "http-loopback" };
+  const source = { kind: "user-agent", ...(context.externalEvent ? { externalEvent: context.externalEvent } : {}), principalId: actor.id, onBehalfOf: clone(actor.onBehalfOf), requestId: context.externalKey ?? context.internalRequestId ?? "internal", submittedAt: now(), transport: context.transport ?? "http-loopback" };
   const goal = company.createGoalRecord({ ...args, priority }, actor, { source, constraints });
   const planTask = company.store.list("tasks").find(task => task.goalId === goal.id && task.kind === "plan") ?? null;
   company.store.event("goal.submitted", goal.id, { priority, constraints, planTaskId: planTask?.id ?? null, decision: { kind: "user-constraint", by: actor.id, basis: "external user-agent goal submission" } }, actor, { goalId: goal.id });
@@ -103,6 +104,7 @@ export function updateCredentialScope(company, args, actor) {
   const scope = validateScope(company.store, { projectIds: args.projectIds ?? credential.scope.projectIds, goalIds: args.goalIds ?? credential.scope.goalIds, allGoals: args.allGoals ?? credential.scope.allGoals, projectCreate: args.projectCreate ?? credential.scope.projectCreate, commands: args.commands ?? credential.scope.commands }, actor.kind);
   const before = summarizeScope(credential.scope);
   const saved = company.store.put("agentCredentials", { ...credential, scope }, args.expectedRevision);
+  refreshCredentialSubscriptions(company.store, saved.id);
   company.store.event("agentCredential.scope.changed", saved.id, { before, after: summarizeScope(scope), decision: { kind: "user-decision", by: actor.id, basis: "owner scope update" } }, actor);
   return { credential: credentialView(saved) };
 }
@@ -113,6 +115,7 @@ export function revokeCredential(company, args, actor) {
   assert(credential.status === "active", "INVALID_TRANSITION", "Credential is already revoked");
   if (args.expectedRevision !== undefined) assert(credential.revision === args.expectedRevision, "REVISION_CONFLICT", "Credential changed; refresh and retry");
   const saved = company.store.put("agentCredentials", { ...credential, status: "revoked", revokedAt: now() }, args.expectedRevision);
+  refreshCredentialSubscriptions(company.store, saved.id);
   company.store.event("agentCredential.revoked", saved.id, { tokenPrefix: saved.tokenPrefix }, actor);
   return { credential: credentialView(saved) };
 }
