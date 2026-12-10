@@ -23,6 +23,28 @@ function block(f, task) {
 const web = () => 'http://127.0.0.1:9001';
 const linkId = link => new URL(link).searchParams.get('acmsReminder');
 
+test('reminder event subscription follows the enabled categories and is released on shutdown', async t => {
+  const f = await fixture(t), service = new OwnerReminders(f.company, { notifier: receiver(), webOrigin: web });
+  const listeners = () => f.store.events.listeners('event');
+  const original = listeners();
+  try {
+    service.start();
+    assert.deepEqual(listeners(), original);
+    configure(service);
+    configure(service, { ...all, completed: false });
+    assert.deepEqual(listeners(), [...original, service.onEvent]);
+    configure(service, { decisions: false, completed: false, failures: false });
+    assert.deepEqual(listeners(), original);
+    configure(service);
+    await service.close();
+    assert.deepEqual(listeners(), original);
+    const unavailable = new OwnerReminders(f.company, { notifier: { supported: false } });
+    unavailable.start();
+    assert.deepEqual(listeners(), original);
+    await unavailable.close();
+  } finally { await service.close(); }
+});
+
 for (const fails of [false, true]) test('goal cancellation only notifies when execution cleanup remains unresolved: ' + fails, async t => {
   const f = await fixture(t), notifier = receiver(), task = f.task();
   const service = new OwnerReminders(f.company, { notifier, webOrigin: web });
