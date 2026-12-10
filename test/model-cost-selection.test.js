@@ -11,7 +11,7 @@ import { fixture, taskWaitDiagnostics, until } from './helpers.js';
 
 const premium = 'fixture-premium', economy = 'fixture-economy', channel = 'local-prices';
 const rate = (uncachedInputMicros, outputMicros) => ({ uncachedInputMicros, outputMicros });
-const reasoning = { efforts: [{ id: 'medium' }, { id: 'high' }], defaultEffort: 'medium' };
+const reasoning = { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }], defaultEffort: 'medium' };
 
 function sheet({ first = rate('900000', '1200000'), second = rate('400000', '700000'), expiresAt = '2099-01-01T00:00:00Z', scope } = {}) {
   return { schema: 'acms-model-route-rates/1', unit: modelCostRateUnit, source: '本地固定费率测试', expiresAt,
@@ -75,6 +75,46 @@ const finish = (f, task) => until(() => f.store.require('tasks', task.id).status
 const reviewCostArgs = source => ({ id: source.id, costRouting: true, expectedDelivery: {
   artifactHash: source.artifactHash ?? null, generation: source.deliveryGeneration ?? 1, contractVersion: source.goalContractVersion ?? 1,
 } });
+
+test('ordinary work and review use the preferred depth while a planned high-risk requirement changes the submitted route', async t => {
+  const f = await fixture(t);
+  const rationale = 'An irreversible migration needs a second independent comparison of the old and new ledger.';
+  const tasks = [{ key: 'doc', title: 'Short document', description: 'Document a setting', acceptance: 'Readable text', dependencies: [] },
+    { key: 'audit', title: 'Check the migration', description: 'Verify the ledger conversion', acceptance: 'Totals reconcile', dependencies: ['doc'],
+      requirements: { reasoningEffort: 'high', sandbox: 'required', rationale } }];
+  const native = fakeNative(f, { activation: (_request, n) => n === 1 ? { stopReason: 'completed', structured: {
+    outcome: 'planned', summary: 'Create two local tasks', rationale: 'Document and verify the change', tasks,
+  } } : null });
+  const order = [{ model: economy, provider: 'spawn', llmProvider: channel, reasoningEffort: 'low' },
+    { model: premium, provider: 'spawn', llmProvider: channel, reasoningEffort: 'high' }];
+  await ownerCommand(f, 'model.preferences.set', { order });
+  const goal = await ownerCommand(f, 'goal.create', { projectId: f.project.id, templateId: f.template.id,
+    title: 'Route by task contract', description: 'Prepare a document and check a migration', acceptance: 'Both pass' });
+  await f.start();
+  const children = await until(() => {
+    const rows = f.store.tasksForGoal(goal.id).filter(task => task.kind === 'work');
+    return rows.length === 2 && rows;
+  });
+  const [doc, audit] = tasks.map(node => children.find(row => row.title === node.title));
+  await finish(f, audit);
+  const review = await ownerCommand(f, 'review.request', { id: doc.id });
+  await finish(f, review);
+  for (const task of [doc, audit, review]) {
+    const high = task.id === audit.id;
+    const attempt = selectedAttempt(f, task);
+    const model = high ? premium : economy, effort = high ? 'high' : 'low';
+    assert.deepEqual(native.calls.find(call => call.taskId === task.id).options, { provider: channel, model, reasoningEffort: effort });
+    assert.deepEqual(attempt.submittedRoute, { provider: 'spawn', llmProvider: channel, model, reasoningEffort: effort });
+    assert.equal(attempt.reportedRoute, undefined);
+    assert.equal(attempt.selection.routeDefault.reasoningEffort, 'medium');
+    assert.equal(attempt.selection.preferenceIndex, high ? 1 : 0);
+    if (high) {
+      assert.equal(attempt.selection.taskRequirements.rationale, rationale);
+      assert.ok(attempt.selection.fallbacks.some(row => row.reason === 'depth_conflict' && row.reasoningEffort === 'low'));
+    }
+  }
+  assert.deepEqual(native.probes, []);
+});
 
 test('owner-budgeted native planning and work serialize unknown charges and retain authorized model choices', async t => {
   const f = await fixture(t);

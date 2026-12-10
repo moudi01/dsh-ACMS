@@ -6,7 +6,7 @@ import { executionOccupancy } from '../core/execution-capacity.js';
 import { SELECTOR_VERSION, MAX_CANDIDATES, bindingFromAgent, buildCandidates, emptyRequirements, modelPolicyFingerprint, selectRoute, selectionError } from '../core/model-selection.js';
 import { inside } from '../runtime/workspaces.js';
 import { PairedRuntimes } from './paired.js';
-import { unknownExecution } from '../runtime/execution-receipt.js';
+import { reportedRunnerRoute, unknownExecution } from '../runtime/execution-receipt.js';
 import { environmentFailure } from '../runtime/preflight.js';
 import { readModelCostRates } from '../runtime/model-cost-rates.js';
 import { goalCostRoute } from '../core/goal-cost-budget.js';
@@ -37,12 +37,20 @@ export class DshAdapter {
   };
   constructor(ctx, company, dataDir, options = {}) { this.ctx = ctx; this.company = company; this.dataDir = dataDir; this.parent = null; this.creatingParent = null; this.activations = new Map(); this.metadata = new Map(); this.diagnostics = new Map(); this.activeProbes = 0; this.paired = options.paired ?? new PairedRuntimes(company, dataDir, { spawn: spec => ctx.subprocess.spawn(spec) }); }
   providers() {
-    const native = [...this.ctx.subagents.providers.values()].filter(p => typeof p.prepareContinuable === "function" && p.capabilities.agentOptions).map(p => ({ name: p.name, model: null, capabilities: p.capabilities, persistent: false, local: true, origin: "internal", capabilitySource: "runtime", continuity: "unsupported", runningMessages: "supported", tools: "supported", sandbox: "supported", inheritsParentContext: p.inheritsParentContext === true, cost: null }));
+    const native = [...this.ctx.subagents.providers.values()].filter(p => typeof p.prepareContinuable === "function" && p.capabilities.agentOptions).map(p => ({ name: p.name, model: null, capabilities: p.capabilities, persistent: false, local: true, origin: "internal", capabilitySource: "runtime", continuity: "unsupported", runningMessages: typeof this.ctx.subagents.sendMessage === "function" ? "supported" : "unsupported", tools: "supported", sandbox: "supported", inheritsParentContext: p.inheritsParentContext ?? null, cost: null }));
     return [...native, ...this.paired.list().map(p => ({ name: p.id, displayName: p.name, model: p.model, capabilities: {}, persistent: p.persistent, local: false, origin: "external", capabilitySource: "config", continuity: p.persistent === true ? "supported" : p.persistent === false ? "unsupported" : "unknown", runningMessages: p.runtime === "codex-app-server" ? "supported" : "unknown", tools: "unknown", sandbox: "unknown", inheritsParentContext: null, reasoningEffort: p.reasoningEffort, probeSupported: p.probeSupported, probeReason: p.probeReason, cost: null }))];
   }
   healthKey(route) { return digest([route.provider, route.llmProvider || '', route.model, route.reasoningEffort || '']); }
-  healthFor(route) {
-    const result = this.company.store?.get('modelHealth', this.healthKey(route));
+  healthFor(route, defaultEffort = route.reasoning?.effective) {
+    let result = this.company.store?.get('modelHealth', this.healthKey(route));
+    if (route.reasoningEffort) {
+      const fallback = this.company.store?.get('modelHealth', this.healthKey({ ...route, reasoningEffort: null }));
+      if (result?.status === 'available' && result.reasoning?.effective && result.reasoning.effective !== route.reasoningEffort) result = null;
+      // Older failed default probes did not retain a depth. Keep the current default unavailable until expiry.
+      const probedEffort = fallback?.reasoning?.effective ?? fallback?.probedEffort ??
+        (fallback?.status === 'unavailable' ? defaultEffort : null);
+      if (probedEffort === route.reasoningEffort && (!result || fallback.checkedAt > result.checkedAt)) result = fallback;
+    }
     return result && Date.now() - Date.parse(result.checkedAt) < 10 * 60000 ? result : { status: 'untested', reason: result ? '上次检测已过期，请重新检测' : '尚未执行实际连通性检测' };
   }
   defaultModel() { return this.ctx.get?.('agentDefaultModel')?.currentSelection() ?? {}; }
@@ -69,7 +77,7 @@ export class DshAdapter {
       const info = native.find(m => m.id === model && m.provider === llmProvider);
       const savedDepth = defaults.model === model && defaults.provider === llmProvider ? defaults.reasoningEffort : null;
       const reasoning = p.origin === 'external' ? { effective: p.reasoningEffort, source: '配对 agent 声明', selectable: false, efforts: [] } : { effective: savedDepth ?? info?.reasoning?.defaultEffort ?? null, configured: savedDepth ?? info?.reasoning?.defaultEffort ?? null, efforts: info?.reasoning?.efforts ?? [], selectable: !!info?.reasoning?.efforts?.length, source: savedDepth ? 'DSH 默认配置' : 'DSH 模型列表' };
-      const route = { provider: p.name, llmProvider, displayName: p.displayName || llm.listProviders().find(x => x.id === llmProvider)?.name || llmProvider, reasoning, persistent: p.persistent, origin: p.origin, capabilitySource: p.capabilitySource ?? (p.origin === "external" ? "config" : "runtime"), continuity: p.continuity ?? (p.persistent === true ? "supported" : p.persistent === false ? "unsupported" : "unknown"), runningMessages: p.runningMessages ?? "unknown", tools: p.tools ?? "unknown", sandbox: p.sandbox ?? "unknown", cost: null, inheritsParentContext: p.inheritsParentContext, probeSupported: p.probeSupported, probeReason: p.probeReason, health: this.healthFor({ provider: p.name, llmProvider, model }) };
+      const route = { provider: p.name, llmProvider, displayName: p.displayName || llm.listProviders().find(x => x.id === llmProvider)?.name || llmProvider, reasoning, persistent: p.persistent, origin: p.origin, capabilitySource: p.capabilitySource ?? (p.origin === "external" ? "config" : "runtime"), continuity: p.continuity ?? (p.persistent === true ? "supported" : p.persistent === false ? "unsupported" : "unknown"), runningMessages: p.runningMessages ?? "unknown", tools: p.tools ?? "unknown", sandbox: p.sandbox ?? "unknown", cost: null, inheritsParentContext: p.inheritsParentContext, probeSupported: p.probeSupported, probeReason: p.probeReason, health: this.healthFor({ provider: p.name, llmProvider, model, reasoningEffort: reasoning.effective }, reasoning.effective) };
       if (!entry.routes.some(r => r.provider === p.name && r.llmProvider === llmProvider)) entry.routes.push(route);
       models.set(model, entry);
     };
@@ -123,15 +131,16 @@ export class DshAdapter {
       }
       effective = requested;
     }
-    return { ...details, reasoning: { ...details.reasoning, configured: details.reasoning.effective, effective, source: requested ? "角色指定" : details.reasoning.source }, health: this.healthFor(input), provider: provider.name, model: routeModel, llmProvider: routeLlmProvider };
+    return { ...details, reasoning: { ...details.reasoning, configured: details.reasoning.effective, effective, source: requested ? "角色指定" : details.reasoning.source }, health: this.healthFor({ ...input, reasoningEffort: effective }, details.reasoning.effective), provider: provider.name, model: routeModel, llmProvider: routeLlmProvider };
   }
   async modelDetails(input, signal) {
     const provider = await this.choose(input, { ignoreHealth: true });
     const route = { provider: provider.name, llmProvider: provider.llmProvider ?? "", model: provider.model, reasoningEffort: input.reasoningEffort ?? null };
-    return { ...await this.routeDetails(route, signal), environment: await this.inspectEntry(provider, route) };
+    const details = await this.routeDetails(route, signal);
+    return { ...details, environment: await this.inspectEntry(provider, { ...route, reasoningEffort: details.reasoning.effective }, undefined, details.reasoning.configured) };
   }
-  async inspectEntry(provider, route, task) {
-    const health = this.healthFor(route);
+  async inspectEntry(provider, route, task, defaultEffort) {
+    const health = this.healthFor(route, defaultEffort);
     const modelVerification = { status: health.status, checkedAt: health.checkedAt ?? null };
     if (provider.origin === 'external') return {
       mounted: 'unknown', authorization: 'unknown', modelVerification,
@@ -168,7 +177,7 @@ export class DshAdapter {
     const selection = await this.select(agent, { requirements: task.requirements, task });
     if (selection.status !== 'selected') return { selection, report: { entry: 'unknown', mounted: 'unknown', authorization: 'unknown', failures: [] } };
     const provider = this.providerFor(selection);
-    const report = await this.inspectEntry(provider, selection.chosen, task);
+    const report = await this.inspectEntry(provider, selection.chosen, task, selection.routeDefault?.reasoningEffort);
     return { selection, report: { ...report, routeVersion: digest([selection.chosen.candidateId, selection.chosen.reasoningEffort,
       report.entryVersion ?? null, report.sandboxMode ?? null]) } };
   }
@@ -178,16 +187,18 @@ export class DshAdapter {
       'ACTIVE_LIMIT', '执行资源已满，请等待任务结束后再检测');
     this.activeProbes++;
     if (this.company.store) this.company.store.transaction(() => this.company.store.event('model.probe.started', String(input.model ?? input.provider ?? 'probe'), { provider: input.provider ?? null, model: input.model ?? null }, OWNER));
-    let result, cleanupPending = false; const started = Date.now();
+    let result, probedEffort = null, cleanupPending = false; const started = Date.now();
     try {
       const provider = await this.choose(input, { ignoreHealth: true });
       input = { ...input, provider: provider.name, llmProvider: provider.llmProvider ?? '', model: provider.model };
       result = await this.diagnostic(async checkSignal => {
         if (!provider.capabilities.agentOptions) {
+          probedEffort = provider.reasoningEffort ?? null;
           const response = await this.paired.run(provider.name, { mode: 'probe', cwd: path.join(this.dataDir, 'diagnostics', randomUUID()), prompt: 'Reply OK only.', contextKey: null }, checkSignal);
           return { reasoning: { effective: response.reasoningEffort ?? null, source: '执行器实际返回', selectable: false, efforts: [] } };
         }
         const details = await this.modelDetails(input, checkSignal); let finished = false;
+        probedEffort = details.reasoning.effective;
         for await (const chunk of this.ctx.get('llm').stream({ provider: provider.llmProvider, model: provider.model, ...(details.reasoning.effective ? { reasoningEffort: details.reasoning.effective } : {}), messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply OK only. This is a connectivity check.' }] }], tools: [], maxTokens: 64, signal: checkSignal })) {
           if (chunk.type === 'finish') { assert(!['error', 'content-filter'].includes(chunk.reason), 'MODEL_PROBE_FAILED', '模型请求未正常结束'); finished = true; }
         }
@@ -197,7 +208,7 @@ export class DshAdapter {
     } catch (e) {
       cleanupPending = e.cleanupUncertain === true;
       if (signal?.aborted || this.closing || e.code === 'PAIRED_PROBE_UNSUPPORTED') throw e;
-      result = { status: 'unavailable', reason: diagnosticMessage(e), code: String(e.code ?? 'MODEL_CHECK_FAILED') };
+      result = { status: 'unavailable', probedEffort, reason: diagnosticMessage(e), code: String(e.code ?? 'MODEL_CHECK_FAILED') };
     } finally { if (!cleanupPending) { this.activeProbes--; if (this.company.store) this.company.store.transaction(() => this.company.store.event('model.probe.finished', String(input.model ?? input.provider ?? 'probe'), { provider: input.provider ?? null, model: input.model ?? null }, OWNER)); } }
     result = { ...result, id: this.healthKey(input), checkedAt: new Date().toISOString(), latencyMs: Date.now() - started };
     if (this.company.store) this.company.store.transaction(() => { this.company.store.put('modelHealth', result); this.company.store.event('model.checked', result.id, { status: result.status }, OWNER); });
@@ -247,7 +258,14 @@ export class DshAdapter {
     } : null;
     const catalog = await this.modelCatalog();
     const policy = this.company.policy();
-    const selection = selectRoute({ candidates: this.candidates(catalog), preferences: this.preferences(), requirements: requirements ?? {}, binding: bindingFromAgent(agent), policy, ignoreHealth, costRouting });
+    const healthForRoute = route => {
+      const health = this.healthFor(route);
+      // A probe at a disclosed depth cannot verify a still-undisclosed default.
+      if (requirements?.verified === 'required' && !route.reasoningEffort && health.reasoning?.effective) return { status: 'untested' };
+      return health;
+    };
+    const selection = selectRoute({ candidates: this.candidates(catalog), preferences: this.preferences(), requirements: requirements ?? {},
+      binding: bindingFromAgent(agent), policy, ignoreHealth, costRouting, healthForRoute });
     if (budgetRouting && selection.costComparison) selection.costComparison.authorization = 'goal-cost-budget';
     return selection;
   }
@@ -309,6 +327,16 @@ export class DshAdapter {
       selection.policyFingerprint === modelPolicyFingerprint(this.company.policy()) &&
       selection.preferencesRevision === this.preferences().revision,
     'ROUTE_PREFLIGHT_STALE', '执行角色、模型策略或偏好已更新，需要重新选路并预检');
+    if (selection.chosen) {
+      const health = this.healthFor(selection.chosen, selection.routeDefault?.reasoningEffort);
+      assert(health.status !== 'unavailable' && (selection.taskRequirements?.verified !== 'required' || health.status === 'available'),
+        'ROUTE_PREFLIGHT_STALE', '所选深度的检测状态已变化，需要重新选路并预检');
+      if (selection.chosen.origin === 'external') {
+        const paired = this.paired.list().find(model => model.id === selection.chosen.provider);
+        assert(paired?.model === selection.chosen.model && (paired.reasoningEffort ?? null) === selection.chosen.reasoningEffort,
+          'ROUTE_PREFLIGHT_STALE', '配对入口的模型或深度已变化，需要重新选路并预检');
+      }
+    }
     const comparison = selection.costComparison;
     if (comparison?.defaultFingerprint) {
       assert(this.costDefaultFingerprint() === comparison.defaultFingerprint,
@@ -326,10 +354,11 @@ export class DshAdapter {
   }
   async start({ task, attempt, agent, prompt, continuation, assertPromptCurrent, verifyPromptMaterials, signal, onAccepted, routeSelection, assertCurrent, authorization, onDispatch }) {
     const selection = routeSelection ?? await this.select(agent, { requirements: task.requirements, task });
+    let routed = selection;
     const beforeDispatch = () => {
       signal.throwIfAborted();
       assertCurrent?.();
-      this.assertTaskRouteCurrent(agent, selection);
+      this.assertTaskRouteCurrent(agent, routed);
     };
     beforeDispatch();
     if (selection.status !== "selected") throw this.selectionFailure(agent, selection, { explainDepth: false });
@@ -357,17 +386,30 @@ export class DshAdapter {
       });
       onDispatch?.();
       const result = this.paired.run(provider.name, input, signal).then(r => {
-        if (this.company.store) this.company.store.transaction(() => { const saved = this.company.store.get("attempts", attempt.id); if (saved) this.company.store.put("attempts", { ...saved, reasoningEffort: r.reasoningEffort ?? null }); });
+        const reportedRoute = reportedRunnerRoute(input.execution, r);
+        if (reportedRoute) this.company.store.transaction(() => {
+          const saved = this.company.store.require('attempts', attempt.id);
+          this.company.store.put('attempts', { ...saved, reportedRoute, reasoningEffort: reportedRoute.reasoningEffort });
+        });
         return r.output;
       });
       return { accepted: false, childId: attempt.id, parentId: null, provider: provider.name, model: provider.model, reasoningEffort, result, dispose: () => result.catch(error => { if (error.cleanupUncertain) throw error; }) };
     }
-    let routed = selection; let details = null;
+    let details = null;
     if (provider.capabilities.agentOptions) {
       try { details = await this.routeDetails({ provider: provider.name, llmProvider: provider.llmProvider ?? "", model: provider.model, reasoningEffort: selection.chosen.reasoningEffort ?? null }, signal); }
       catch (error) { beforeDispatch(); if (error.code !== "REASONING_UNSUPPORTED") throw error; throw selectionError(this.depthSelectionFailure(selection, provider, error.reason)); }
       const effective = details.reasoning.effective ?? null;
-      if (routed.chosen && routed.chosen.reasoningEffort !== effective) routed = { ...routed, chosen: { ...routed.chosen, reasoningEffort: effective } };
+      if (routed.chosen.reasoningEffort !== effective) {
+        routed = { ...routed, chosen: { ...routed.chosen, reasoningEffort: effective } };
+        const health = this.healthFor(routed.chosen, details.reasoning.configured);
+        if (health.status === 'unavailable' || routed.taskRequirements?.verified === 'required' && health.status !== 'available') {
+          const reason = health.status === 'unavailable' ? 'health_unavailable' : 'capability_unknown';
+          throw selectionError({ ...routed, status: 'blocked', chosen: null,
+            blocked: { code: 'NO_ELIGIBLE_CANDIDATE', message: '所选模型最终深度 ' + (effective ?? '未知') + ' 没有可用的检测记录。' },
+            fallbacks: [{ ...routed.chosen, reason }, ...routed.fallbacks].slice(0, MAX_CANDIDATES) });
+        }
+      }
     }
     const reasoningEffort = details?.reasoning.effective ?? routed.chosen.reasoningEffort ?? provider.reasoningEffort ?? null;
     checkAuthorizedRoute(reasoningEffort);

@@ -21,6 +21,7 @@ try {
   await expect(page.locator(".acms-preference-list > li")).toHaveCount(2);
   await page.getByRole("button", { name: "上移 2", exact: true }).click();
   await page.getByLabel("偏好标签 1").fill("首选模型");
+  await page.getByLabel("偏好深度 1").selectOption("low");
   expect(diagnostics.length).toBe(0);
   await page.getByRole("button", { name: "保存偏好", exact: true }).click();
   await expect(page.getByText("模型偏好已保存", { exact: true })).toBeVisible();
@@ -28,6 +29,7 @@ try {
   expect(saved.order.length).toBe(2);
   expect(saved.order[0].model).toBe("deepseek-flash");
   expect(saved.order[0].label).toBe("首选模型");
+  expect(saved.order[0].reasoningEffort).toBe("low");
   expect(saved.revision).toBe(1);
   expect(diagnostics.length).toBe(0);
   await page.screenshot({ path: "test-results/ui/model-preferences.png", fullPage: true });
@@ -46,7 +48,8 @@ try {
   await page.getByRole("heading", { name: task.title, exact: true }).click();
   await page.locator("details.acms-run").first().locator("summary").click();
   await expect(page.getByText("用户偏好第 1 项", { exact: true })).toBeVisible();
-  await expect(page.getByText(/offline-test-model：health_unavailable/)).toBeVisible();
+  await expect(page.getByText(/offline-test-model：检测不可用/)).toBeVisible();
+  await expect(page.locator('details.acms-run[open]').getByText('未知（无执行器回报）', { exact: true })).toBeVisible();
   await expect(page.getByText("模型通道", { exact: true }).first()).toBeVisible();
   await page.screenshot({ path: "test-results/ui/model-selection-evidence.png", fullPage: true });
   await page.getByRole("button", { name: "编辑任务", exact: true }).click();
@@ -55,9 +58,17 @@ try {
   const enableCostRouting = taskEdit.getByLabel("允许此低风险任务比较等价模型费率");
   await expect(enableCostRouting).not.toBeChecked();
   await enableCostRouting.check();
+  await taskEdit.getByText("模型与能力要求", { exact: true }).click();
+  await taskEdit.getByLabel("任务必需思考深度").fill("high");
+  await taskEdit.getByLabel("沙箱要求").selectOption("required");
+  await taskEdit.getByLabel("任务选路理由").fill("金额迁移验收需在隔离目录核对跨版本结果");
   await taskEdit.getByRole("button", { name: "保存", exact: true }).click();
   await expect(taskEdit).toHaveCount(0);
   expect(server.company.store.require("tasks", task.id).costRouting).toBe(true);
+  const requirements = server.company.store.require("tasks", task.id).requirements;
+  expect(requirements.reasoningEffort).toBe("high");
+  expect(requirements.sandbox).toBe("required");
+  expect(requirements.rationale).toContain("跨版本");
   server.company.store.transaction(() => {
     const saved = server.company.store.require("tasks", task.id);
     const baseline = { model: "deepseek-reasoner", reasoningEffort: "medium", rates: { uncachedInputMicros: "900000", outputMicros: "1200000" } };

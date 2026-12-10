@@ -33,6 +33,8 @@ test('paired runner performs manual probe then automatic execution', async t => 
   const probe = await adapter.probeModel({ provider: candidate.id, model: candidate.model }); assert.equal(probe.status, 'available'); assert.equal(probe.reasoning.effective, 'high');
   const task = f.task(); await f.start(); await until(() => f.store.require('tasks', task.id).status === 'succeeded');
   const attempts = f.store.list('attempts'); assert.equal(attempts.length, 1); assert(attempts.every(a => a.provider === candidate.id));
+  assert.deepEqual(attempts[0].submittedRoute, { provider: candidate.id, llmProvider: '', model: candidate.model, reasoningEffort: 'high' });
+  assert.deepEqual(attempts[0].reportedRoute, { source: 'runner', model: candidate.model, reasoningEffort: 'high' });
   assert.equal(await readFile(path.join(f.store.require('tasks', task.id).workspace.path, 'output.txt'), 'utf8'), 'Fixture delivery');
   assert.equal(paired.running.size, 0);
 });

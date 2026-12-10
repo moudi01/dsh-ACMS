@@ -7,10 +7,10 @@ export const MAX_CANDIDATES = 50;
 export function modelPolicyFingerprint(policy = {}) {
   return "sha256:" + digest({ allowedProviders: policy.allowedProviders ?? [], allowedModels: policy.allowedModels ?? [] });
 }
-export const FALLBACK_REASONS = Object.freeze(["unauthorized_provider", "unauthorized_model", "provider_unavailable", "health_unavailable", "capability_mismatch", "capability_unknown", "route_mismatch", "preference_model_absent", "explicit_binding_absent"]);
+export const FALLBACK_REASONS = Object.freeze(["unauthorized_provider", "unauthorized_model", "provider_unavailable", "health_unavailable", "capability_mismatch", "capability_unknown", "route_mismatch", "preference_model_absent", "explicit_binding_absent", "depth_conflict", "preference_depth_unavailable"]);
 export const BLOCKED_CODES = Object.freeze(["EXPLICIT_BINDING_UNAVAILABLE", "NO_AUTHORIZED_PROVIDER", "NO_ELIGIBLE_CANDIDATE", "CAPABILITY_UNKNOWN"]);
 const REQUIREMENT_MODES = Object.freeze({ continuity: ["required", "preferred", "none"], runningMessages: ["required", "optional", "none"], tools: ["required", "optional", "none"], sandbox: ["required", "optional", "none"], verified: ["required", "optional", "none"] });
-const REQUIREMENT_KEYS = Object.freeze(["continuity", "inheritsParentContext", "runningMessages", "tools", "sandbox", "verified", "isolation", "model", "provider", "llmProvider", "reasoningEffort"]);
+const REQUIREMENT_KEYS = Object.freeze(["continuity", "inheritsParentContext", "runningMessages", "tools", "sandbox", "verified", "isolation", "model", "provider", "llmProvider", "reasoningEffort", "rationale"]);
 const BINDING_FIELDS = Object.freeze(["model", "provider", "llmProvider", "reasoningEffort"]);
 export function emptyRequirements() {
   return { continuity: "none", inheritsParentContext: null, runningMessages: "none", tools: "none", sandbox: "none", verified: "none", isolation: null, model: null, provider: null, llmProvider: null, reasoningEffort: null };
@@ -29,6 +29,9 @@ export function normalizeRequirements(raw = {}) {
   assert(requirements.isolation == null || requirements.isolation === "independent-review", "INVALID_INPUT", "isolation must be independent-review or null");
   for (const key of ["model", "provider", "llmProvider"]) requirements[key] = optionalString(requirements[key], "requirements." + key, 200);
   requirements.reasoningEffort = optionalString(requirements.reasoningEffort, "requirements.reasoningEffort", 80);
+  const rationale = optionalString(requirements.rationale, "requirements.rationale", 500)?.trim();
+  if (rationale) requirements.rationale = rationale;
+  else delete requirements.rationale;
   return requirements;
 }
 function preferenceId(value) {
@@ -126,7 +129,8 @@ function routeExclusion(candidate, requirements, binding, mode) {
     const required = requirements[key];
     if (required != null && required !== "" && candidate[key] !== required) return "route_mismatch";
   }
-  const wantedEffort = (mode === "explicit" ? binding.reasoningEffort : null) ?? requirements.reasoningEffort;
+  if (binding.reasoningEffort && requirements.reasoningEffort && binding.reasoningEffort !== requirements.reasoningEffort) return "depth_conflict";
+  const wantedEffort = binding.reasoningEffort ?? requirements.reasoningEffort;
   if (wantedEffort) {
     if (candidate.reasoning?.effective === wantedEffort) return null;
     const known = candidate.reasoning?.selectable === true || candidate.reasoning?.effective != null;
@@ -147,15 +151,13 @@ function evaluate(candidate, requirements, binding, mode, ignoreHealth) {
   const route = routeExclusion(candidate, requirements, binding, mode); if (route) return route;
   return requirementExclusion(candidate, requirements, ignoreHealth);
 }
-function entryMatches(candidate, entry) {
-  if (candidate.model !== entry.model) return false;
-  for (const key of ["provider", "llmProvider", "reasoningEffort"]) if (entry[key] != null && entry[key] !== "" && candidate[key] !== entry[key]) return false;
-  return true;
+function entryRouteMatches(candidate, entry) {
+  return ["model", "provider", "llmProvider"].every(key => !entry[key] || candidate[key] === entry[key]);
 }
-function selectedEffort(candidate, binding, mode, requirements) {
-  const wanted = (mode === "explicit" ? binding.reasoningEffort : null) ?? requirements.reasoningEffort;
-  if (wanted) return wanted;
-  return candidate.reasoning?.effective ?? null;
+function preferenceMatches(candidate, entry, requirements) {
+  const effort = entry.reasoningEffort;
+  return entryRouteMatches(candidate, entry) && (!effort || (!requirements.reasoningEffort || requirements.reasoningEffort === effort) &&
+    (candidate.reasoningEffort === effort || candidate.reasoning?.selectable && candidate.reasoning.efforts?.some(item => item.id === effort)));
 }
 const DETAILS = {
   unauthorized_provider: "provider is not in the authorized provider policy",
@@ -166,7 +168,9 @@ const DETAILS = {
   capability_unknown: "a required capability is unknown or undeclared",
   route_mismatch: "the route does not match the explicit binding or task requirement",
   preference_model_absent: "the preferred model is not offered by any authorized provider",
-  explicit_binding_absent: "no authorized route matches the explicit binding"
+  explicit_binding_absent: "no authorized route matches the explicit binding",
+  depth_conflict: "configured reasoning depth conflicts with the required task depth",
+  preference_depth_unavailable: "the preferred depth is not declared by the route"
 };
 function fallbackOf(candidate, reason) {
   return { candidateId: candidate.candidateId, model: candidate.model, provider: candidate.provider, reason, detail: DETAILS[reason] ?? reason };
@@ -180,35 +184,44 @@ function blockedCode(candidates, exclusions) {
   if (authorized.length && authorized.every(candidate => exclusions.get(candidate.candidateId) === "capability_unknown")) return "CAPABILITY_UNKNOWN";
   return "NO_ELIGIBLE_CANDIDATE";
 }
-export function selectRoute({ candidates = [], preferences = { order: [], revision: 0 }, requirements, binding = {}, policy = {}, ignoreHealth = false, costRouting = null } = {}) {
+export function selectRoute({ candidates = [], preferences = { order: [], revision: 0 }, requirements, binding = {}, policy = {}, ignoreHealth = false, costRouting = null, healthForRoute } = {}) {
   const normalizedRequirements = normalizeRequirements(requirements ?? {});
   const order = Array.isArray(preferences.order) ? preferences.order : [];
   const mode = bindingActive(binding) ? "explicit" : "auto";
-  const exclusions = new Map();
-  const considered = candidates.map(candidate => {
-    const exclusion = evaluate(candidate, normalizedRequirements, binding, mode, ignoreHealth);
-    exclusions.set(candidate.candidateId, exclusion);
-    return { ...candidate, eligible: exclusion === null, exclusion };
-  });
+  const inspect = (candidate, effort) => {
+    const route = healthForRoute ? { ...candidate, health: healthForRoute({ ...candidate, reasoningEffort: effort }) } : candidate;
+    const exclusion = evaluate(route, normalizedRequirements, binding, mode, ignoreHealth);
+    return { ...route, eligible: exclusion === null, exclusion, healthEffort: effort };
+  };
+  const requiredEffort = binding.reasoningEffort ?? normalizedRequirements.reasoningEffort;
+  const considered = candidates.map(candidate => inspect(candidate, requiredEffort ?? candidate.reasoningEffort));
+  const exclusions = new Map(considered.map(candidate => [candidate.candidateId, candidate.exclusion]));
   const eligible = considered.filter(candidate => candidate.eligible);
-  const fallbacks = considered.filter(candidate => !candidate.eligible).map(candidate => fallbackOf(candidate, candidate.exclusion));
+  const preferenceFallbacks = [];
   let chosen = null; let preferenceIndex = null; let bindingDescriptor = null; let blocked = null;
   if (mode === "explicit") {
     if (eligible.length) {
       chosen = rankWithin(eligible, normalizedRequirements)[0];
       bindingDescriptor = { mode: "explicit", source: "agent-binding", preferenceId: null };
     } else {
-      blocked = { code: "EXPLICIT_BINDING_UNAVAILABLE", message: "The explicit model binding has no authorized, capable and available route" };
-      if (!considered.some(candidate => entryMatches(candidate, binding))) fallbacks.push(syntheticFallback({ ...binding, provider: binding.provider ?? "", llmProvider: binding.llmProvider ?? "" }, "explicit_binding_absent"));
+      const conflict = binding.reasoningEffort && normalizedRequirements.reasoningEffort && binding.reasoningEffort !== normalizedRequirements.reasoningEffort;
+      blocked = { code: "EXPLICIT_BINDING_UNAVAILABLE", message: conflict ?
+        `角色绑定深度 ${binding.reasoningEffort} 与任务要求 ${normalizedRequirements.reasoningEffort} 冲突。` : "The explicit model binding has no authorized, capable and available route" };
+      if (!considered.some(candidate => entryRouteMatches(candidate, binding))) preferenceFallbacks.push(syntheticFallback({ ...binding, provider: binding.provider ?? "", llmProvider: binding.llmProvider ?? "" }, "explicit_binding_absent"));
     }
   } else {
     for (let index = 0; index < order.length && !chosen; index++) {
       const entry = order[index];
-      const matches = eligible.filter(candidate => entryMatches(candidate, entry));
+      const routes = considered.filter(candidate => preferenceMatches(candidate, entry, normalizedRequirements))
+        .map(candidate => entry.reasoningEffort && candidate.healthEffort !== entry.reasoningEffort ? inspect(candidate, entry.reasoningEffort) : candidate);
+      const matches = routes.filter(candidate => candidate.eligible);
       if (matches.length) {
         chosen = rankWithin(matches, normalizedRequirements)[0];
         preferenceIndex = index;
         bindingDescriptor = { mode: "preference", source: "user-preference", preferenceId: entry.id };
+        considered[considered.findIndex(candidate => candidate.candidateId === chosen.candidateId)] = chosen;
+      } else if (entry.reasoningEffort && routes.length) {
+        preferenceFallbacks.push({ ...fallbackOf(routes[0], routes[0].exclusion), preferenceId: entry.id, reasoningEffort: entry.reasoningEffort });
       }
     }
     if (!chosen && eligible.length) {
@@ -224,23 +237,32 @@ export function selectRoute({ candidates = [], preferences = { order: [], revisi
     const allowedModels = policy.allowedModels ?? [];
     for (let index = 0; index < scanned; index++) {
       const entry = order[index];
-      if (considered.some(candidate => entryMatches(candidate, entry))) continue;
+      if (considered.some(candidate => preferenceMatches(candidate, entry, normalizedRequirements))) continue;
       let reason = "route_mismatch";
       if (allowedModels.length && !allowedModels.includes(entry.model)) reason = "unauthorized_model";
       else if (entry.provider && allowedProviders.length && !allowedProviders.includes(entry.provider)) reason = "unauthorized_provider";
       else if (!candidates.some(candidate => candidate.model === entry.model)) reason = "preference_model_absent";
-      fallbacks.push(syntheticFallback(entry, reason));
+      else if (entry.reasoningEffort && considered.some(candidate => entryRouteMatches(candidate, entry))) {
+        reason = normalizedRequirements.reasoningEffort && entry.reasoningEffort !== normalizedRequirements.reasoningEffort ? "depth_conflict" : "preference_depth_unavailable";
+      }
+      preferenceFallbacks.push({ ...syntheticFallback(entry, reason), preferenceId: entry.id, reasoningEffort: entry.reasoningEffort ?? null });
     }
   }
   const cost = chosen && costRouting ? chooseCostRoute({ baseline: chosen, eligible, binding: bindingDescriptor,
     requirements: normalizedRequirements, context: costRouting }) : null;
   if (cost) chosen = cost.candidate;
+  const fallbacks = [...preferenceFallbacks, ...considered.filter(candidate => !candidate.eligible).map(candidate => fallbackOf(candidate, candidate.exclusion))];
   const limitedFallbacks = fallbacks.slice(0, MAX_CANDIDATES);
   return {
     selectorVersion: SELECTOR_VERSION,
     status: chosen ? "selected" : "blocked",
     binding: bindingDescriptor ?? { mode, source: mode === "explicit" ? "agent-binding" : "stable-default", preferenceId: null },
-    chosen: chosen ? { candidateId: chosen.candidateId, model: chosen.model, provider: chosen.provider, llmProvider: chosen.llmProvider, reasoningEffort: selectedEffort(chosen, binding, mode, normalizedRequirements), origin: chosen.origin, persistent: chosen.persistent } : null,
+    configuredBinding: { ...binding }, matchedPreference: preferenceIndex === null ? null : { ...order[preferenceIndex] },
+    routeDefault: chosen ? { model: chosen.model, provider: chosen.provider, llmProvider: chosen.llmProvider, reasoningEffort: chosen.reasoningEffort,
+      source: chosen.reasoning?.source ?? null } : null,
+    chosen: chosen ? { candidateId: chosen.candidateId, model: chosen.model, provider: chosen.provider, llmProvider: chosen.llmProvider,
+      reasoningEffort: binding.reasoningEffort ?? normalizedRequirements.reasoningEffort ?? order[preferenceIndex]?.reasoningEffort ?? chosen.reasoningEffort ?? null,
+      origin: chosen.origin, persistent: chosen.persistent } : null,
     preferenceIndex,
     considered: considered.slice(0, MAX_CANDIDATES),
     fallbacks: limitedFallbacks,

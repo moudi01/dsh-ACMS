@@ -237,6 +237,7 @@ for (const protocol of ['runner', 'codex-app-server']) for (const persistent of 
   const saved = f.store.require('attempts', a.id);
   assert.equal(saved.recovery.status, 'completed');
   assert.equal(saved.meteredUsage?.counts.totalTokens, protocol === 'runner' ? undefined : 25);
+  assert.deepEqual(saved.reportedRoute, protocol === 'runner' ? { source: 'runner', model: model.model, reasoningEffort: null } : undefined);
   await f.engine.stop();
   await f.engine.start();
   assert.deepEqual(f.store.require('attempts', a.id).meteredUsage, saved.meteredUsage);

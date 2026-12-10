@@ -30,6 +30,12 @@ export function validExecution(ref) {
   const expected = executionIdentity({ id: ref.provider, model: ref.model, persistent: ref.persistent, runtime: ref.runtime }, { ...ref, mode: 'task' });
   return ref.runKey === expected.runKey && ref.threadKey === expected.threadKey && digest(ref) === digest(expected);
 }
+
+export function reportedRunnerRoute(ref, response) {
+  if (ref?.runtime !== 'runner' || response?.executed !== true || response.model !== ref.model) return null;
+  const effort = response.reasoningEffort;
+  return { source: 'runner', model: ref.model, reasoningEffort: typeof effort === 'string' && effort.length <= 80 && effort.trim() ? effort.trim() : null };
+}
 export function receiptPaths(dataDir, ref) {
   const file = path.join(dataDir, 'paired-runs', `${digest(ref.runKey)}.json`);
   return { file, lock: `${file}.lock` };
@@ -152,7 +158,9 @@ export function readExecution(dataDir, attempt) {
       const output = value.response?.output;
       const complete = ref.kind === 'probe' ? typeof output === 'string' && output.trim().length > 0 : output && typeof output === 'object' && !Array.isArray(output);
       if (value.response?.executed !== true || !complete) return unknownExecution('完成回执没有完整结果，不能据此重新调用模型', 'RECOVERY_CORRUPT');
+      const reportedRoute = reportedRunnerRoute(ref, value.response);
       return { status: 'completed', cleanupConfirmed: true, finishedAt: value.finishedAt, result: value.response.output, ...evidence,
+        ...(reportedRoute ? { reportedRoute } : {}),
         reason: '身份匹配的完成回执与进程树清理已核实；恢复结果，无需模型调用', actions: [] };
     }
     if (value.response != null) return unknownExecution('停止回执含有冲突的完成结果', 'RECOVERY_CORRUPT');

@@ -2,7 +2,12 @@ import { assert } from './util.js';
 
 const taskAttemptPageSize = 30;
 
-export const attemptForOwner = ({ meteredUsage, reroutedTurn, ...attempt }) => attempt;
+export function attemptForOwner({ meteredUsage, reroutedTurn, ...attempt }) {
+  if (reroutedTurn || meteredUsage?.modelRerouted) return { ...attempt, reportedRoute: { source: 'rerouted', model: null, reasoningEffort: null } };
+  if (meteredUsage?.servedModel && meteredUsage.servedModel === attempt.model) return { ...attempt,
+    reportedRoute: { source: 'codex-turn', model: meteredUsage.servedModel, llmProvider: meteredUsage.modelProvider, reasoningEffort: null } };
+  return attempt;
+}
 
 export function attemptForPanel(attempt) {
   const { id, revision, taskId, goalId, agentId, status, startedAt, elapsedMs, cleanupPending, cleanupUncertain,

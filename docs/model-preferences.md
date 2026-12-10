@@ -15,17 +15,18 @@ ACMS 允许所有者持久设置有序的模型偏好。偏好只影响自动选
 
 ## 思考深度与选路一致性
 
-选择结果里的 chosen.reasoningEffort 就是启动时实际使用的思考深度：显式绑定或任务 reasoningEffort 优先，否则使用所选通道的默认深度。
+选择器先核对授权、角色绑定与任务硬要求。角色的显式深度与任务必需深度不同，任务会记录冲突并阻塞。在自动选择范围内，任务有必需深度时采用该值，跳过要求其他深度的偏好条目。任务未限定深度时，使用第一个合格偏好条目的深度。条目未指定深度或所有偏好均未命中时沿用所选入口的默认深度。
 
 - 启动前读取模型详情时使用的就是已经选出的同一个 provider / model / llmProvider / 深度；不会再拿原角色重新选一次路。
-- 详情读取、attempt.selection、attempt.reasoningEffort 与 startActivation 的 agentOptions 必须描述同一结果。
+- `attempt.selection.chosen` 记录所选模型和深度。原生启动前解析详情时会补齐可确定的默认深度。执行器接受请求后，`attempt.submittedRoute` 记录已提交的入口、通道、模型和深度，与该次启动参数对应。
+- 任务详情单独显示执行器回报的实际结果。普通配对执行器的匹配回执可以报告模型和深度。Codex 的同轮匹配回执可以确认模型和通道，实际深度保留未知。发生改派时单独标记。早期的 `attempt.reasoningEffort` 来源可能是配置或运行回执，界面按历史字段展示。
 - 内部 DSH 入口在目录尚未声明思考深度时允许先选出候选，但在启动前用模型详情校验；不支持时任务以 model-selection 阻塞（EXPLICIT_BINDING_UNAVAILABLE 或 NO_ELIGIBLE_CANDIDATE，回退原因 route_mismatch 或 capability_unknown），不会被偏好或其他候选静默替换。
 - 外部配对入口无法在启动前读取详情；角色显式要求的深度与配对声明的 reasoningEffort 不一致，或声明为未知时，选择阶段就按 capability_unknown / route_mismatch 排除，不会启动外部执行器。
 - 已声明且一致的深度仍然可用，例如配对声明 high 且角色绑定 high。
 
 ## 设置与清除
 
-在「模型列表 → 模型偏好」中可以从当前模型目录添加条目、上移、下移、填写标签、保存或清除。列表顺序就是优先级顺序，最多 20 项。
+在「模型列表 → 模型偏好」中可以从当前模型目录添加条目、选择该入口声明的深度、上移、下移、填写标签、保存或清除。列表顺序就是优先级顺序，最多 20 项。
 
 - 保存：model.preferences.set，参数为 order 和可选的 expectedRevision。
 - 清除：model.preferences.clear，参数为可选的 expectedRevision。清除后记录仍存在，order 为空数组，版本号递增，便于审计。
@@ -51,13 +52,14 @@ ACMS 允许所有者持久设置有序的模型偏好。偏好只影响自动选
 
 - binding.mode：explicit、preference 或 default。
 - preferenceIndex：选中偏好条目的序号；默认选择为 null。
-- chosen.reasoningEffort：实际使用的思考深度，可能与候选默认深度不同。
-- fallbacks：被排除候选的原因，封闭枚举包括 unauthorized_provider、unauthorized_model、health_unavailable、capability_mismatch、capability_unknown、route_mismatch、preference_model_absent、explicit_binding_absent。
+- `chosen.reasoningEffort` 记录所选深度，可能与候选默认深度不同。实际回报见任务详情中的「实际模型与深度」。
+- `configuredBinding`、`matchedPreference`、`routeDefault` 和 `taskRequirements` 保留当轮的配置与约束。负责人或所有者可以在任务要求的 `rationale` 中说明验收风险和选路理由。
+- `fallbacks` 记录被排除的候选及原因，包括 unauthorized_provider、unauthorized_model、provider_unavailable、health_unavailable、capability_mismatch、capability_unknown、route_mismatch、preference_model_absent、explicit_binding_absent、depth_conflict 和 preference_depth_unavailable。
 - blocked.code：EXPLICIT_BINDING_UNAVAILABLE、NO_AUTHORIZED_PROVIDER、NO_ELIGIBLE_CANDIDATE 或 CAPABILITY_UNKNOWN。
 
 偏好条目不可用时，逐候选记录原因；显式绑定不可用直接阻塞，不会静默改用偏好。没有合格候选同样是阻塞而不是临时错误：任务保持 blocked，创建待处理问题，不自动重试，直到所有者或负责人调整绑定、偏好或补充候选。
 
-偏好条目的授权回退按以下优先顺序归类：偏好模型不在 allowedModels → unauthorized_model；偏好入口不在 allowedProviders → unauthorized_provider；模型未被任何已授权入口提供 → preference_model_absent；其余不匹配 → route_mismatch。因此同一模型由多个入口提供时，未授权的入口不会被误报为 route_mismatch。详情读取与启动使用同一个已选路由（provider + llmProvider + model），详情缓存按完整路由区分，切换模型不会复用旧模型的思考深度。
+回退说明先核对模型与入口授权，再检查目录是否提供该模型。深度与任务硬要求冲突时记录 `depth_conflict`，入口未声明支持偏好深度时记录 `preference_depth_unavailable`。详情读取与启动使用同一个已选路由（provider + llmProvider + model），详情缓存按完整路由区分。
 
 ## 负责人可见性与一致性
 
