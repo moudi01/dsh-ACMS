@@ -1,9 +1,10 @@
+import { attachmentBytes, taskAttachmentRefs } from '../core/owner-attachments.js';
 import { promises as fs, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { runContained } from './host-command.js';
 import { AcmsError, assert, digest } from '../core/util.js';
-import { publishCollaboration, syncCollaboration, verifyCollaboration, isCollaborationPath } from './collaboration.js';
+import { mountOwnerAttachments, publishCollaboration, syncCollaboration, verifyCollaboration, isCollaborationPath } from './collaboration.js';
 import { deliveryGeneration, taskContractVersion } from '../core/goal-contract.js';
 import { checkIdentity, copyProject, inputFingerprint, prepareDependencies, verifyInCopy } from './project-environment.js';
 import { includedProjectInput } from './project-inputs.js';
@@ -95,6 +96,17 @@ export class WorkspaceManager {
     }
   }
   async prepare(task, attempt) {
+    const refs = taskAttachmentRefs(this.company.store, task);
+    const inputs = refs.map(ref => ({ ref, bytes: attachmentBytes(this.company.store, ref) }));
+    const workspace = await this.prepareTaskDirectory(task, attempt);
+    try { return await mountOwnerAttachments(workspace, inputs); }
+    catch (error) {
+      // Preserve a newly-created Git worktree or copy for the next attempt.
+      error.preparedWorkspace = workspace;
+      throw error;
+    }
+  }
+  async prepareTaskDirectory(task, attempt) {
     // A goal-level review has no single author workspace: materialize the
     // immutable artifact blobs of every delivered task into a fresh copy.
     if (task.reviewScope === 'goal') return this.prepareGoalReview(task);

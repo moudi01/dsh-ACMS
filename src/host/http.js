@@ -1,3 +1,4 @@
+import { attachmentLimits } from '../core/owner-attachment-limits.js';
 import { promises as fs } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { assert, digest, OWNER } from '../core/util.js';
@@ -35,9 +36,19 @@ function downloadMime(value) {
 }
 
 export function json(value, status = 200) { return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } }); }
-async function body(request) {
+async function body(request, ownerCommand = false) {
   assert(request.headers.get('content-type')?.split(';')[0] === 'application/json', 'CONTENT_TYPE', 'JSON content type is required');
-  const text = await request.text(); assert(text.length <= 262144, 'BODY_LIMIT', 'Request exceeds 256 KiB'); return JSON.parse(text);
+  const text = await request.text();
+  if (text.length <= 262144) return JSON.parse(text);
+  const uploadLimit = Math.ceil(attachmentLimits.totalBytes / 3) * 4 + 4 * attachmentLimits.count;
+  assert(ownerCommand && text.length <= 262144 + uploadLimit, 'BODY_LIMIT', '请求超过允许大小。');
+  const input = JSON.parse(text);
+  const args = input.name === 'goal.createWithProject' ? input.args?.goal : input.args;
+  assert(['goal.create', 'goal.createWithProject', 'interaction.answer'].includes(input.name) &&
+    Array.isArray(args?.attachments) && args.attachments.length <= attachmentLimits.count, 'BODY_LIMIT', '普通命令最大 256 KiB。');
+  const encoded = args.attachments.reduce((n, file) => n + (typeof file?.base64 === 'string' ? file.base64.length : 0), 0);
+  assert(text.length - encoded <= 262144, 'BODY_LIMIT', '附件之外的命令内容最大 256 KiB。');
+  return input;
 }
 async function waitForEventChange(store, changed, signal, timeout) {
   if (changed() || signal?.aborted) return;
@@ -129,7 +140,7 @@ export function createRoutes(runtime) {
       assert(false, 'PAIRING_ACTION', '未知配对操作');
     },
     '/api/acms/command': async request => {
-      assert(request.method === 'POST', 'METHOD', 'POST required'); const input = await body(request);
+      assert(request.method === 'POST', 'METHOD', 'POST required'); const input = await body(request, true);
       let args = input.args ?? {};
       // An already recorded approval can only replay its result in Company.
       // A newer preview must not intercept that request before idempotency checks.

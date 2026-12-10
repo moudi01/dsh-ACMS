@@ -277,6 +277,43 @@ export async function syncCollaboration(company, project, task, workspace) {
     ...(compact ? { handoff: compact.metadata } : {}) } };
 }
 
+function ownerInputFilename(ref) {
+  assert(/^[0-9a-f]{64}$/.test(ref.sha256), 'ATTACHMENT_CONTENT', '附件版本无效。');
+  const extension = /\.([a-z0-9]{1,12})$/i.exec(ref.name)?.[1].toLowerCase() ?? 'bin';
+  return 'owner-input-' + ref.sha256 + '.' + extension;
+}
+
+export async function mountOwnerAttachments(workspace, inputs) {
+  if (!inputs.length) return workspace;
+  const folder = await workspaceFolder(workspace, true);
+  const mounted = [];
+  for (const { ref, bytes } of inputs) {
+    const name = ownerInputFilename(ref), filename = path.join(folder, name);
+    const existing = await regular(filename);
+    if (!existing || existing.size !== bytes.length || hash(await fs.readFile(filename)) !== ref.sha256) {
+      await atomic(filename, bytes);
+    }
+    mounted.push({ ...ref, workspacePath: '.acms/' + name });
+  }
+  return { ...workspace, ownerAttachments: mounted };
+}
+
+export function verifyDispatchOwnerAttachments(workspace) {
+  if (!workspace?.ownerAttachments?.length) return;
+  const folder = path.join(workspace.path, '.acms');
+  for (const dir of [workspace.path, folder]) {
+    const st = lstatSync(dir, { throwIfNoEntry: false });
+    assert(st?.isDirectory() && !st.isSymbolicLink(), 'ATTACHMENT_CONTENT', '附件工作目录不可读。');
+  }
+  for (const ref of workspace.ownerAttachments) {
+    const name = ownerInputFilename(ref), filename = path.join(folder, name);
+    const st = lstatSync(filename, { throwIfNoEntry: false });
+    assert(ref.workspacePath === '.acms/' + name && st?.isFile() && !st.isSymbolicLink() &&
+      st.size === ref.bytes && hash(readFileSync(filename)) === ref.sha256, 'ATTACHMENT_CONTENT',
+    '工作区内的附件缺失或已修改，请重新准备「' + ref.name + '」。');
+  }
+}
+
 function collaborationFiles(workspace) {
   return Object.entries(workspace.collaboration?.files ?? {}).map(([file, expected]) => {
     assert(/^[a-f0-9]{64}$/.test(expected) && (['context.json', 'shared.md', 'README.md', LEGACY_HISTORY].includes(file) ||
@@ -286,6 +323,7 @@ function collaborationFiles(workspace) {
 }
 
 export async function verifyCollaboration(workspace) {
+  verifyDispatchOwnerAttachments(workspace);
   const files = collaborationFiles(workspace);
   if (!files.length) return;
   const folder = await workspaceFolder(workspace, false);

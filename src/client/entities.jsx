@@ -1,3 +1,4 @@
+import { OwnerAttachmentList } from './owner-attachments.jsx';
 import React, { useState } from 'react';
 import { api } from './api.js';
 import { GithubPanel } from './github.jsx';
@@ -614,6 +615,7 @@ export function EntityDrawer({ kind, entity, data, close, navigate, open, chat, 
     {kind === 'agent' && chat && <button className="primary" onClick={() => chat(entity.id)}>与智能体对话</button>}
     {(kind === 'project' && entity.mode === 'git' || kind === 'goal' && project && entity.source?.kind === 'github') &&
       <GithubPanel key={entity.id} project={project ?? entity} goal={kind === 'goal' ? entity : null} templates={data.templates ?? []} navigate={navigate} open={open} />}
+    {kind === 'goal' && !!entity.attachments?.length && <section><h3>已提交的目标附件</h3><OwnerAttachmentList files={entity.attachments} /></section>}
     {kind === 'goal' && entity.planApproval && act && <GoalPlanApproval goal={entity} data={data} act={act} busy={busy} />}
     {kind === 'goal' && act && <><GoalControls goal={entity} companyPaused={data.policy.paused} act={act} open={open} busy={busy} /><GoalRuntimeBudget goal={entity} data={data} open={open} busy={busy} runtimeNow={runtimeNow} /><GoalCostBudget key={entity.id} goal={entity} tasks={tasks} act={act} busy={busy} /><GoalAttemptUsage key={entity.id} goalId={entity.id} tasks={tasks} /><GoalReviewState goal={entity} approvals={(data.deliveryApprovals ?? []).filter(record => record.goalId === entity.id).reverse()} deliveryRepository={project?.deliveryRepository} taskCount={tasks.length} taskLimit={data.policy.maxTasksPerGoal} act={act} busy={busy} /></>}
     {goals.length > 0 && <section><h3>所属目标</h3>{goals.map(g => <button className="acms-entity-link" key={g.id} onClick={() => navigate('goal', g.id)}>{g.title} →</button>)}</section>}
