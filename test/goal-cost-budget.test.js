@@ -515,6 +515,8 @@ for (const scenario of ['automatic', 'owner-gate', 'price-changed', 'bill-too-hi
       await until(() => !root().blocker?.awaitingPlanningBill);
       assert.equal(root().status, 'blocked');
       assert.equal(f.store.require('plans', plan.id).approvalStatus, 'pending');
+      assert.equal(f.store.pageScoped({ goalIds: [target.id], after: 0, limit: 200 }).entries
+        .filter(event => event.type === 'plan.approval.required' && event.data.planId === plan.id).length, scenario === 'owner-gate' ? 0 : 1);
       assert.deepEqual(priced.calls, [root().id]);
       if (scenario === 'price-changed') assert.match(root().blocker.reason, /估算已变化/);
       if (scenario === 'bill-too-high') assert.match(root().blocker.reason, /余额无法覆盖/);

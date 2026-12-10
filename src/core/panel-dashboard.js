@@ -141,6 +141,19 @@ function goalBadge(store, { hasCancelledReview, ...row }, tasks) {
 
 const pendingByRows = new WeakMap();
 
+export function pendingDeliveryApproval(company, goal) {
+  if (!goal?.deliveryApproval || goal.status !== 'succeeded' || !goal.composition?.passed) return false;
+  const { store } = company;
+  const project = store.get('projects', goal.projectId);
+  const { hash, candidate } = goalDeliveryState(store, goal, { ...checkpointDeliverySources(store, goal), project });
+  const template = store.get('templates', goal.templateId ?? 'base');
+  const review = store.latestGoalReviewForContract(goal.id, goal.contractVersion ?? 1, { evidenceOnly: true });
+  const asset = finalGoalComposition(company, goal, candidate, hash, { project, template, review });
+  const prior = goal.candidateMerge;
+  return !!asset && !goal.deliveryApproval.returnedVersions?.includes(asset.version) &&
+    (!prior || prior.selection?.deliveryHash !== asset.deliveryHash || prior.selection?.version !== asset.version || prior.status === 'previewed');
+}
+
 function dashboardPending(company, rows) {
   const priorPending = pendingByRows.get(rows);
   if (priorPending) return priorPending;
@@ -162,14 +175,7 @@ function dashboardPending(company, rows) {
   for (const row of store.db.prepare(`SELECT body,revision FROM entities INDEXED BY dashboard_pending_delivery
     WHERE ${possibleDelivery} AND NOT (${decidedDelivery}) ORDER BY rowid`).iterate()) {
     const goal = rowWithBody(row);
-    const project = store.get('projects', goal.projectId);
-    const { hash, candidate } = goalDeliveryState(store, goal, { ...checkpointDeliverySources(store, goal), project });
-    const template = store.get('templates', goal.templateId ?? 'base');
-    const review = store.latestGoalReviewForContract(goal.id, goal.contractVersion ?? 1, { evidenceOnly: true });
-    const asset = finalGoalComposition(company, goal, candidate, hash, { project, template, review });
-    const prior = goal.candidateMerge;
-    if (asset && !goal.deliveryApproval.returnedVersions?.includes(asset.version) &&
-      (!prior || prior.selection?.deliveryHash !== asset.deliveryHash || prior.selection?.version !== asset.version || prior.status === 'previewed')) {
+    if (pendingDeliveryApproval(company, goal)) {
       deliveries.push({ id: goal.id, goalId: goal.id, kind: 'delivery', title: goal.title });
     }
   }

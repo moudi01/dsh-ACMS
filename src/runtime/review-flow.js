@@ -177,7 +177,7 @@ function createOwnerGate(engine, source, review, { kind, reworks, maxReworks, fe
     origin: { kind: "owner-rework-gate", decidedBy: null, createdBy: "scheduler", basis: reason },
   }, SYSTEM);
   store.put("tasks", { ...gate, status: "blocked", blocker: { kind, reason, question } });
-  store.put("interactions", { id: id("interaction"), taskId: gate.id, goalId: source.goalId, taskGeneration: gate.generation, kind, reason, question, status: "pending" });
-  store.event("review.rework.gate", gate.id, { sourceTaskId: source.id, reviewTaskId: review.id, reworks, maxReworks, kind }, SYSTEM, { goalId: source.goalId });
+  const interaction = store.put("interactions", { id: id("interaction"), taskId: gate.id, goalId: source.goalId, taskGeneration: gate.generation, kind, reason, question, status: "pending" });
+  store.event("review.rework.gate", gate.id, { sourceTaskId: source.id, reviewTaskId: review.id, interactionId: interaction.id, reworks, maxReworks, kind }, SYSTEM, { goalId: source.goalId });
   return gate;
 }

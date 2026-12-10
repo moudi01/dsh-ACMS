@@ -494,12 +494,13 @@ export class Engine {
       this.ensureCapacityOwnerEntry(this.store.require('goals', goal.id), { key, used, hardLimit, boxLimit, checkpoint, message: error.message });
       return null;
     }
+    let interaction;
     if (!usable) {
       this.store.put('tasks', { ...task, status: 'blocked', blocker: { kind: 'assignment', reason: '时间盒到点但没有可用负责人', question } });
-      this.store.put('interactions', { id: id('interaction'), taskId: task.id, goalId: goal.id, taskGeneration: task.generation, kind: 'assignment', reason: '时间盒到点但没有可用负责人', question, status: 'pending' });
+      interaction = this.store.put('interactions', { id: id('interaction'), taskId: task.id, goalId: goal.id, taskGeneration: task.generation, kind: 'assignment', reason: '时间盒到点但没有可用负责人', question, status: 'pending' });
     }
     this.store.put('goals', { ...this.store.require('goals', goal.id), timeBox: { key, boxMs: boxLimit, warnedAt: now(), coordinationTaskId: task.id, releasedAt: null, checkpoint } });
-    this.store.event('goal.timebox.warning', goal.id, { coordinationTaskId: task.id, key, usedMs: used, hardLimitMs: hardLimit, boxLimitMs: boxLimit, reserveMs: policy.timeBoxReserveMs ?? 0, checkpoint }, SYSTEM, { goalId: goal.id });
+    this.store.event('goal.timebox.warning', goal.id, { coordinationTaskId: task.id, ...(interaction ? { interactionId: interaction.id } : {}), key, usedMs: used, hardLimitMs: hardLimit, boxLimitMs: boxLimit, reserveMs: policy.timeBoxReserveMs ?? 0, checkpoint }, SYSTEM, { goalId: goal.id });
     return task;
     });
   }
@@ -1253,10 +1254,10 @@ export class Engine {
     // owner pause into work. Owner-facing blocks keep the pause status untouched.
     const paused = task.status === 'paused';
     this.store.put('tasks', { ...task, status: paused ? 'paused' : 'blocked', integrationPending: task.integrationPending || task.status === 'integrating', blocker: { kind, reason } });
-    this.store.put('interactions', { id: id('interaction'), taskId: task.id, goalId: task.goalId, taskGeneration: task.generation, kind, reason, question, status: 'pending' });
+    const interaction = this.store.put('interactions', { id: id('interaction'), taskId: task.id, goalId: task.goalId, taskGeneration: task.generation, kind, reason, question, status: 'pending' });
     // Snapshot the executor at block time; later reassignment must not rewrite history.
     const executor = task.agentId ? this.store.get('agents', task.agentId) : null;
-    this.store.event('task.blocked', task.id, { kind, reason, route: 'owner', ...(task.agentId ? { executorId: task.agentId, executorName: executor?.name ?? null, executorRole: executor?.role ?? null } : {}) }, SYSTEM);
+    this.store.event('task.blocked', task.id, { kind, reason, route: 'owner', interactionId: interaction.id, ...(task.agentId ? { executorId: task.agentId, executorName: executor?.name ?? null, executorRole: executor?.role ?? null } : {}) }, SYSTEM);
     return this.store.require('tasks', task.id);
   }
   refreshCoordinationAttempt(task, attempt) {

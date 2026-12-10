@@ -124,6 +124,13 @@ test('Github owner flow recovers one issue, comment and accepted PR and reconcil
     assert.equal((await act('refresh', { goalId })).pull.status.ci, 'PENDING');
     remote.runId--; remote.ci = 'FAILURE';
     assert.equal((await act('refresh', { goalId })).pull.status.ci, 'PENDING');
+    remote.runId++;
+    assert.equal((await act('refresh', { goalId })).pull.status.ci, 'FAILURE');
+    await act('refresh', { goalId });
+    const episodes = disk.pageScoped({ goalIds: [goalId], limit: 200 }).entries
+      .filter(e => e.type === 'goal.github.check_failed').map(e => e.data.episode);
+    assert.equal(episodes.length, 2);
+    assert.equal(new Set(episodes).size, 2);
     remote.runId++; remote.ci = 'SUCCESS'; remote.review = 'APPROVED'; remote.state = 'MERGED';
     assert.equal((await act('refresh', { goalId })).pull.status.state, 'MERGED');
     remote.state = 'OPEN'; remote.updatedAt = '2026-11-01T00:00:00Z';

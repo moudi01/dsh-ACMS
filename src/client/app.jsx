@@ -14,6 +14,8 @@ import { CAPACITY_LABELS } from '../core/execution-capacity.js';
 import { entityDeletionReason, isLiveAttempt } from '../core/entity-actions.js';
 import { EntityDrawer, EntityTrash, ChangeHistory, entityLabels, usdFromMicros } from './entities.jsx';
 import { CompanyContextLimits, ContextLimit, DispatchContextEvidence, RetentionChoice } from './context-budget.jsx';
+import { OwnerReminderSettings } from './owner-reminders.jsx';
+import { listenReminderTarget } from './reminder-navigation.js';
 import { TaskRouteEvidence, TaskRouteRequirements, fallbackText } from './task-route.jsx';
 import { ConversationWindow } from './conversation.jsx';
 import { AccessPage } from './access.jsx';
@@ -175,6 +177,18 @@ export function App() {
   const chat = (agentId, taskId = null, exact = false) => setConversation({ agentId, taskId: exact ? (taskId ?? null) : (taskId ?? data?.attempts.find(a => a.agentId === agentId && a.status === 'running')?.taskId ?? null) });
   const navigate = (kind, id) => { setModal(null); setSelection(kind === 'task' ? { id } : null); setEntityView(kind === 'task' ? null : { kind, id }); };
   const selectTask = id => navigate('task', id);
+  const reminderArrival = useRef(null);
+  useEffect(() => listenReminderTarget((target, applied) => {
+    reminderArrival.current = { target, applied };
+    setTab('overview'); setConversation(null);
+    navigate(target.taskId ? 'task' : 'goal', target.taskId ?? target.goalId);
+  }), []);
+  useEffect(() => {
+    const item = reminderArrival.current;
+    if (item && tab === 'overview' && (item.target.taskId ? selected === item.target.taskId : entityView?.id === item.target.goalId)) {
+      reminderArrival.current = null; item.applied();
+    }
+  }, [tab, selection, entityView]);
   const [busy, setBusy] = useState(false); const [notice, setNotice] = useState(''); const [actionError, setActionError] = useState('');
   const taskUnavailable = selection && data && (data.dashboardView
     ? context?.code === 'NOT_FOUND' : !data.tasks.some(task => task.id === selected));
@@ -275,7 +289,7 @@ export function App() {
         {tab === 'workflows' && <><PageHead eyebrow="GOAL TEMPLATES" title="目标模板" description="模板描述整个目标如何实现；任务是最小执行粒度，不再有阶段。基础模板为 拆分 → 执行 → 最终审查。" action={<button className="primary" onClick={() => open('workflow')}>＋ 新建模板</button>} /><div className="acms-flow-list">{(data.templates ?? []).map(t => <section key={t.id} className="acms-panel"><div className="acms-sectionhead"><div><h2>{t.name}</h2><span className="acms-muted">版本 {t.version} · {t.finalReview ? '含最终审查' : '不含最终审查'}</span></div><button onClick={() => open('workflow', t)}>编辑并发布新版本</button></div><div className="acms-flow-stages">{(t.phases ?? []).map((p, i) => <React.Fragment key={p.id}>{i > 0 && <span className="acms-flow-arrow">→</span>}<div className={`acms-stage ${p.id === 'execute' ? 'work' : 'review'}`}><small>阶段 {i + 1}</small><h3>{p.name}</h3><span>{p.id === 'plan' ? '负责人拆分' : p.id === 'final-review' ? '目标交付后总体审查' : '执行与交付'}</span></div></React.Fragment>)}</div></section>)}</div></>}
         {tab === 'artifacts' && <EvidencePage key={epoch} data={data} navigate={navigate} open={open} />}
         {tab === 'access' && <AccessPage data={data} refresh={refresh} />}
-        {tab === 'settings' && <><PageHead eyebrow="OWNER BOUNDARIES" title="公司设置" description="这些边界由你控制。管理智能体可以在边界内调整执行方式。" /><div className="acms-overview-grid"><section className="acms-panel"><div className="acms-sectionhead"><h2>资源与权限</h2><button onClick={() => open('policy', data.policy)}>编辑边界</button></div><dl className="acms-definition"><dt>最大同时执行</dt><dd>{data.policy.maxConcurrent} 个</dd><dt>协调预留</dt><dd>{data.policy.controlSlots} 个</dd><dt>每个目标任务上限</dt><dd>{data.policy.maxTasksPerGoal} 项</dd><dt>单任务执行尝试</dt><dd>{data.policy.maxAttempts} 次</dd><dt>最大返工</dt><dd>{data.policy.maxReworks} 次</dd><dt>目标时间盒</dt><dd>{data.policy.goalTimeBoxMs ? `${(data.policy.goalTimeBoxMs / 60000).toFixed(1)} 分钟` : '未启用'}</dd><dt>收尾预留</dt><dd>{data.policy.timeBoxReserveMs ? `${(data.policy.timeBoxReserveMs / 60000).toFixed(1)} 分钟` : '未设置'}</dd><dt>单次执行时限</dt><dd>{data.policy.turnTimeoutMs / 60000} 分钟</dd><dt>允许的执行器</dt><dd>{data.policy.allowedProviders.join('、') || '使用已安装执行器'}</dd></dl></section><section className="acms-panel"><div className="acms-sectionhead"><h2>项目与检查</h2><button onClick={() => open('project')}>＋ 添加项目</button></div>{!data.projects.length ? <Empty title="尚未添加项目">指定一个工作目录，并配置验收检查。</Empty> : data.projects.map(p => <button className="acms-project-row" key={p.id} onClick={() => open('project', p)}><b>{p.name}</b><code>{p.repoRoot}</code><span>{p.mode === 'git' ? 'Git 隔离工作副本' : '独立目录副本'} · {p.checks.length} 项检查 · {p.autoMerge ? '默认自动集成' : '保留交付版本'}{p.planApproval && ' · 新目标须批准计划'}{p.deliveryApproval && ' · 新目标须批准交付'}</span></button>)}</section></div><section className="acms-panel"><div className="acms-sectionhead"><h2>运行信息</h2><span>ACMS {data.runtime.version}</span></div><dl className="acms-definition"><dt>数据位置</dt><dd><code>{data.runtime.dataDir}</code></dd><dt>宿主通信</dt><dd>DSH 原生通道 · 无独立管理端口</dd><dt>执行器</dt><dd>{data.runtime.providers.map(p => p.name).join('、') || '未安装'}</dd></dl></section></>}
+        {tab === 'settings' && <><PageHead eyebrow="OWNER BOUNDARIES" title="公司设置" description="这些边界由你控制。管理智能体可以在边界内调整执行方式。" /><div className="acms-overview-grid"><OwnerReminderSettings /><section className="acms-panel"><div className="acms-sectionhead"><h2>资源与权限</h2><button onClick={() => open('policy', data.policy)}>编辑边界</button></div><dl className="acms-definition"><dt>最大同时执行</dt><dd>{data.policy.maxConcurrent} 个</dd><dt>协调预留</dt><dd>{data.policy.controlSlots} 个</dd><dt>每个目标任务上限</dt><dd>{data.policy.maxTasksPerGoal} 项</dd><dt>单任务执行尝试</dt><dd>{data.policy.maxAttempts} 次</dd><dt>最大返工</dt><dd>{data.policy.maxReworks} 次</dd><dt>目标时间盒</dt><dd>{data.policy.goalTimeBoxMs ? `${(data.policy.goalTimeBoxMs / 60000).toFixed(1)} 分钟` : '未启用'}</dd><dt>收尾预留</dt><dd>{data.policy.timeBoxReserveMs ? `${(data.policy.timeBoxReserveMs / 60000).toFixed(1)} 分钟` : '未设置'}</dd><dt>单次执行时限</dt><dd>{data.policy.turnTimeoutMs / 60000} 分钟</dd><dt>允许的执行器</dt><dd>{data.policy.allowedProviders.join('、') || '使用已安装执行器'}</dd></dl></section><section className="acms-panel"><div className="acms-sectionhead"><h2>项目与检查</h2><button onClick={() => open('project')}>＋ 添加项目</button></div>{!data.projects.length ? <Empty title="尚未添加项目">指定一个工作目录，并配置验收检查。</Empty> : data.projects.map(p => <button className="acms-project-row" key={p.id} onClick={() => open('project', p)}><b>{p.name}</b><code>{p.repoRoot}</code><span>{p.mode === 'git' ? 'Git 隔离工作副本' : '独立目录副本'} · {p.checks.length} 项检查 · {p.autoMerge ? '默认自动集成' : '保留交付版本'}{p.planApproval && ' · 新目标须批准计划'}{p.deliveryApproval && ' · 新目标须批准交付'}</span></button>)}</section></div><section className="acms-panel"><div className="acms-sectionhead"><h2>运行信息</h2><span>ACMS {data.runtime.version}</span></div><dl className="acms-definition"><dt>数据位置</dt><dd><code>{data.runtime.dataDir}</code></dd><dt>宿主通信</dt><dd>DSH 原生通道 · 无独立管理端口</dd><dt>执行器</dt><dd>{data.runtime.providers.map(p => p.name).join('、') || '未安装'}</dd></dl></section></>}
       </div>}
     </main>
     {needsContext && context?.error && <div className="acms-toast" role="alert">{context.error}

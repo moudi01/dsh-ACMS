@@ -207,7 +207,17 @@ export class GithubIntegration {
             version: pull.version, number: pull.number, url: web(repository, 'pull/' + pull.number), head: status.head,
             acceptedHead: status.acceptedHead, checksUrl: status.checksUrl, failures: status.failures,
           } : null;
-          if (digest(current.githubFailure ?? null) !== digest(failure)) this.store.put('goals', { ...current, githubFailure: failure });
+          const previous = current.githubFailure;
+          const continuing = failure && previous && previous.number === failure.number &&
+            previous.head === failure.head && previous.version === failure.version;
+          if (failure && !continuing) failure.episode = id('githubFailure');
+          else if (failure && previous?.episode) failure.episode = previous.episode;
+          if (digest(previous ?? null) !== digest(failure)) {
+            this.store.put('goals', { ...current, githubFailure: failure });
+            if (failure && !continuing) this.store.event('goal.github.check_failed', current.id, {
+              number: failure.number, head: failure.head, version: failure.version, episode: failure.episode,
+            }, OWNER);
+          }
           return this.store.put('githubPulls', { ...pull, status, checkedAt: now() });
         });
       }
