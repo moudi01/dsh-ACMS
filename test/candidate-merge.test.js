@@ -302,10 +302,19 @@ test('a checked-out delivery rechecks partial checkout and owner edits after res
   await until(() => !s.current().candidateMerge.recoveryRequested, 75000, s.diagnostics);
   assert.equal(s.current().candidateMerge.status, 'reconciling');
   assert.deepEqual(await fs.readFile(path.join(source, 'raw.bin')), binary);
+  await fs.writeFile(path.join(source, 'owner-commit.txt'), 'later independent commit');
+  await git(source, 'add', '--', 'owner-commit.txt');
+  await git(source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '-m', 'Later owner work');
+  const later = await git(source, 'rev-parse', 'HEAD');
+  await success(await routes.decision('reconcile', { id: s.goal.id, previewId: chosen.id }));
+  await until(() => !s.current().candidateMerge.recoveryRequested, 75000, s.diagnostics);
+  assert.equal(s.current().candidateMerge.status, 'reconciling');
+  assert.deepEqual(await fs.readFile(path.join(source, 'raw.bin')), binary);
   await fs.rename(path.join(source, 'raw.bin'), path.join(source, 'owner-saved.bin'));
   await success(await routes.decision('reconcile', { id: s.goal.id, previewId: chosen.id }));
   await until(() => s.current().candidateMerge.status === 'failed', 75000, s.diagnostics);
   assert.equal(await fs.readFile(path.join(source, 'owner-saved.txt'), 'utf8'), 'owner edit during recovery');
+  assert.equal(await git(source, 'rev-parse', 'HEAD'), later);
   assert.equal(s.applyCalls(), 0);
 });
 
