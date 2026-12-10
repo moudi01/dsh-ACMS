@@ -66,6 +66,9 @@ export function monitorCheckpoint(runtime, credential, goal, ifVersion) {
   const project = store.get('projects', goal.projectId);
   const { hash: deliveryHash, candidate } = goalDeliveryState(store, goal, { ...checkpointDeliverySources(store, goal), project });
   const control = goal.executionControl;
+  const budget = store.get('goalCostBudgets', goal.id);
+  const waitingBill = budget?.bestEffortAttempt?.status === 'awaiting-receipt' ? budget.bestEffortAttempt : null;
+  const failure = goal.githubFailure;
   const snapshot = {
     goal: {
       id: goal.id, projectId: goal.projectId, status: goal.status, revision: goal.revision,
@@ -80,6 +83,11 @@ export function monitorCheckpoint(runtime, credential, goal, ifVersion) {
     },
     access: { eventsRead: canReadEvents, projectStatus: project?.status ?? null, projectRevision: project?.revision ?? null },
     scheduling: scheduling(engine, company.policy(), heartbeat, checked),
+    attention: {
+      pendingCostReceipt: waitingBill ? { attemptId: waitingBill.id, taskId: waitingBill.taskId } : null,
+      costBreachAttemptId: budget?.breach?.attemptId ?? null,
+      githubFailure: failure ? { number: failure.number, version: failure.version, head: failure.head } : null,
+    },
     taskCounts: Object.fromEntries(rows.taskCounts.map(row => [row.status, row.count])),
     nonTerminalTasks: rows.tasks.map(taskSummary),
     slots: rows.slots,

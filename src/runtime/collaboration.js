@@ -40,8 +40,8 @@ async function immutable(filename, contents) {
   try { await fs.writeFile(filename, contents, { flag: 'wx' }); }
   catch (e) { if (e.code !== 'EEXIST') throw e; assert(await fs.readFile(filename, 'utf8') === contents, 'COLLABORATION_CHANGED', '协作证据写入冲突'); }
 }
-async function publishHandoffHistory(folder, revision, contents) {
-  const filename = path.join(folder, historyFilename(revision));
+async function publishHandoffHistory(folder, revision, contents, name = historyFilename(revision)) {
+  const filename = path.join(folder, name);
   if (!await regular(filename)) {
     const stage = path.join(folder, '.tmp-' + randomUUID());
     try {
@@ -51,6 +51,25 @@ async function publishHandoffHistory(folder, revision, contents) {
   }
   assert(await regular(filename) && hash(await fs.readFile(filename)) === revision, 'COLLABORATION_CHANGED',
     '交接历史与固定摘要不符，请恢复原版本后继续');
+}
+export async function publishDispatchMaterials(workspace, reference, contents) {
+  const folder = await workspaceFolder(workspace, true);
+  const name = 'task-prompt-' + hash(contents) + '.json';
+  assert(reference.path === '.acms/' + name, 'COLLABORATION_CHANGED', '派发资料与版本不符。');
+  await publishHandoffHistory(folder, reference.sha256, contents, name);
+}
+
+export function verifyDispatchMaterials(workspace, reference) {
+  if (!reference) return;
+  const folder = path.join(workspace.path, '.acms');
+  const name = 'task-prompt-' + reference.sha256 + '.json';
+  assert(/^[a-f0-9]{64}$/.test(reference.sha256) && reference.path === '.acms/' + name &&
+    [workspace.path, folder].every(dir => { const st = lstatSync(dir, { throwIfNoEntry: false }); return st?.isDirectory() && !st.isSymbolicLink(); }),
+  'DISPATCH_MATERIALS_STALE', '派发资料的目录或版本已变化。');
+  const filename = path.join(folder, name);
+  const st = lstatSync(filename, { throwIfNoEntry: false });
+  assert(st?.isFile() && !st.isSymbolicLink() && hash(readFileSync(filename)) === reference.sha256,
+    'DISPATCH_MATERIALS_STALE', '固定版本的派发资料已变化。');
 }
 async function seed(filename, contents) {
   if (await regular(filename)) return;

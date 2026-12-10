@@ -4,7 +4,8 @@ import path from 'node:path';
 import { assert, id, now, parseResult, digest, SYSTEM, OWNER, TERMINAL } from '../core/util.js';
 import { prepareTaskPrompt } from './prompt.js';
 import { assertTaskReviewContextCurrent, prepareTaskReviewContext } from './review-context.js';
-import { verifyCollaboration, verifyDispatchCollaboration } from './collaboration.js';
+import { publishDispatchMaterials, verifyCollaboration, verifyDispatchCollaboration, verifyDispatchMaterials } from './collaboration.js';
+import { assertContextFits, effectiveContextBudget } from '../core/context-budget.js';
 import { assertManagerContextCurrent, managerTaskContext } from './manager-task-context.js';
 import { selectionBlocked } from '../core/model-selection.js';
 import { acceptPlanFlow, releaseSettledPlanningBills } from '../core/plan-ledger.js';
@@ -25,7 +26,7 @@ import { readCommandCleanup } from './host-command.js';
 import { withAttemptUsage } from './attempt-usage.js';
 import { markGoalCostCleanup } from '../core/goal-cost-budget.js';
 import { admitTaskCost, assertTaskCostCurrent, closeOptionalDeferralQuote, holdTaskCost, interruptUnlaunchedTaskCost, matchesTaskCostAuthorization,
-  reconcileTaskCost, releaseTaskCostWaits, settleAvailableTaskCosts, settleUndispatchedCost } from './goal-cost-budget.js';
+  reconcileTaskCost, releaseTaskCostWaits, settleAvailableTaskCosts, settleTaskCleanup, settleUndispatchedCost } from './goal-cost-budget.js';
 import { preparationForTask } from '../core/project-preparation.js';
 import { withdrawOptionalDeferral } from '../core/cost-optional.js';
 import { reviewCancellation } from '../core/task-actions.js';
@@ -154,7 +155,10 @@ export class Engine {
         this.store.transaction(() => closeOptionalDeferralQuote(this, previous, null, '核价在宿主重启前未完成，本轮未延期。'));
         continue;
       }
-      if (clean) this.store.transaction(() => { this.fenced(); markGoalCostCleanup(this.store, previous.id); });
+      if (clean) this.store.transaction(() => {
+        this.fenced();
+        settleTaskCleanup(this.store, previous, this.store.get('goalCostAttempts', previous.id), fact);
+      });
       if (previous.resultDeferred && ownsTask && clean &&
           (!currentTask.stopRequested || currentTask.stopRequested === 'paused')) {
         this.store.transaction(() => {
@@ -666,18 +670,29 @@ export class Engine {
       guardPreparation();
       const managerContext = managerIndex ? managerTaskContext(this.store, task) : null;
       const pairedModel = preflight.selection?.chosen && this.store.get('externalModels', preflight.selection.chosen.provider);
-      const promptOptions = { modelContext, hostEvidence, taskReviewContext, managerContext: managerContext?.contract,
+      const provider = preflight.selection?.chosen?.provider ?? (agent.provider === 'auto' ? null : agent.provider);
+      const contextBudget = effectiveContextBudget(this.company.policy(), task, provider);
+      const promptOptions = { modelContext, hostEvidence, taskReviewContext, contextBudget, managerContext: managerContext?.contract,
         allowContinuation: pairedModel?.runtime === 'codex-app-server' && pairedModel.persistent === true };
-      const { text: prompt, continuation } = prepareTaskPrompt(this.company, task, attempt, promptOptions);
+      const prepared = prepareTaskPrompt(this.company, task, attempt, promptOptions);
+      const { text: prompt, continuation, receipt: promptContext } = prepared;
+      if (promptContext.materials) await publishDispatchMaterials(task.workspace, promptContext.materials, prepared.contents);
       let dispatchAccepted = false;
       const collaboration = task.workspace?.collaboration;
       const workHandoff = ['work', 'repair'].includes(task.kind) && collaboration?.handoff
-        ? { revision: collaboration.revision, history: collaboration.handoff.history, promptUtf8Bytes: Buffer.byteLength(prompt, 'utf8') } : null;
+        ? { revision: collaboration.revision, history: collaboration.handoff.history, omitted: collaboration.handoff.omitted,
+          promptUtf8Bytes: promptContext.preparedBytes } : null;
       const assertCurrent = () => {
         controller.signal.throwIfAborted();
         const current = this.currentAttemptTask(attempt);
         const goal = this.store.require('goals', current.goalId);
         assertGoalOpen(goal);
+        if (!dispatchAccepted) {
+          const currentBudget = effectiveContextBudget(this.company.policy(), current, provider);
+          assert(currentBudget.limitBytes === contextBudget.limitBytes && currentBudget.retention === contextBudget.retention,
+            'ROUTE_PREFLIGHT_STALE', '上下文预算已变化，需要重新准备本轮派发。');
+          verifyDispatchMaterials(current.workspace, promptContext.materials);
+        }
         // Preparation and adapter setup can consume the remaining shared runtime between ticks.
         if (!attempt.costDeferralRequestId && goalRuntimeSpent(goal, this.store.runningAndPreparingAttempts()) >= goalRuntimeLimit(goal, this.company.policy())) {
           abortGoalRuntime(controller);
@@ -700,10 +715,14 @@ export class Engine {
           holdTaskCost(this, attempt, task, cost.denied);
           return cost;
         }
+        // Only the verified Codex handshake can choose a smaller retained-thread delta.
+        if (!continuation || !this.adapter.supportsVerifiedTaskPrompt || (cost.executor && cost.executor !== this.adapter.bestEffortCost)) {
+          assertContextFits(promptContext.preparedBytes, promptContext, 'full');
+        }
         if (attempt.preparingHost) task = this.store.put('tasks', { ...task, attempts: task.attempts + 1 });
         if (task.costBudgetHold) task = this.store.put('tasks', { ...task, costBudgetHold: null,
           blocker: task.blocker?.kind === 'cost-budget' ? null : task.blocker });
-        attempt = this.store.put('attempts', { ...attempt, status: 'running', preparingHost: false, environment: preflight.report,
+        attempt = this.store.put('attempts', { ...attempt, status: 'running', preparingHost: false, environment: preflight.report, promptContext,
           ...(hostEvidence ? { hostEvidence } : {}) });
         this.store.event('attempt.starting', attempt.id, { taskId: task.id }, SYSTEM);
         return cost;
@@ -713,10 +732,14 @@ export class Engine {
       const onAccepted = (taskPrompt) => this.store.transaction(() => {
         this.fenced();
         const received = this.store.require('attempts', attempt.id);
+        const confirmed = { ...received.promptContext, submittedBytes: taskPrompt?.utf8Bytes ?? promptContext.preparedBytes,
+          mode: taskPrompt?.mode ?? 'full', threadMode: taskPrompt?.threadMode ?? activation?.threadMode ?? 'unknown' };
+        let submittedRoute = received.submittedRoute;
         if (received.selection?.chosen && !received.submittedRoute) {
           const { provider, llmProvider, model, reasoningEffort } = received.selection.chosen;
-          this.store.put('attempts', { ...received, submittedRoute: { provider, llmProvider, model, reasoningEffort } });
+          submittedRoute = { provider, llmProvider, model, reasoningEffort };
         }
+        this.store.put('attempts', { ...received, promptContext: confirmed, ...(submittedRoute ? { submittedRoute } : {}) });
         if (continuation && typeof taskPrompt?.runKey === 'string') {
           const saved = this.store.require('attempts', attempt.id);
           assert(saved.execution?.runKey === taskPrompt.runKey, 'RECOVERY_IDENTITY', '任务提示回执的执行身份已变化');
@@ -750,7 +773,8 @@ export class Engine {
         this.store.transaction(() => {
           assertCurrent();
           attempt = this.store.put('attempts', { ...this.store.require('attempts', attempt.id),
-            ...(taskReviewContext ? { reviewContext: { ...taskReviewContext.receipt, promptUtf8Bytes: Buffer.byteLength(prompt, 'utf8') } } : {}),
+            ...(taskReviewContext ? { reviewContext: { ...taskReviewContext.receipt,
+              ...(prepared.reviewEvidence ? { inlineBytes: 0, evidence: prepared.reviewEvidence } : {}), promptUtf8Bytes: promptContext.preparedBytes } } : {}),
             ...(managerContext ? { managerContext: { ...managerContext.contract.goalTaskIndex, promptUtf8Bytes: Buffer.byteLength(prompt, 'utf8') } } : {}),
             ...(workHandoff ? { workHandoff } : {}) });
         });
@@ -879,7 +903,7 @@ export class Engine {
             this.store.put('attempts', { ...saved, status: 'reconciling', cleanupPending: true, recovery: { status: 'unknown', reason: recoveryFailure.message, actions: ['refresh-receipt', 'inspect-execution'] } });
             return;
           }
-          if (authorization && costLaunchInvoked) markGoalCostCleanup(this.store, saved.id);
+          if (authorization && costLaunchInvoked) settleTaskCleanup(this.store, saved, authorization, usageReceipt);
           if (!saved.preflightOnly || saved.cleanupPending !== false) {
             this.store.put('attempts', { ...saved, cleanupPending: false });
             this.store.event('attempt.cleanup.confirmed', saved.id, { taskId: saved.taskId }, SYSTEM);
@@ -1268,6 +1292,13 @@ export class Engine {
         this.store.put('tasks', { ...task, attempts: previousAttempts });
         this.block(task, 'human', '配对 Codex 的原任务线程仍在运行或未确认空闲，本次派发已停止。',
           `请核对配对端的原任务线程 ${error.threadId}，并在其空闲后恢复此任务。`);
+        return;
+      }
+      if (!aborted && !stopped && !this.closing && error.code === 'CONTEXT_BUDGET_EXCEEDED') {
+        const saved = this.store.require('attempts', attempt.id);
+        this.store.put('attempts', { ...saved, preflightOnly: true, promptContext: { ...saved.promptContext, ...error.details } });
+        const held = this.store.put('tasks', { ...task, attempts: previousAttempts, retryAt: null });
+        this.blockForOwner(held, 'context-budget', error.message, '请在公司设置或任务设置调整提示上限，再回复以重新准备当前合同。');
         return;
       }
       if (!stopped && !this.closing && error.code !== 'GOAL_RUNTIME_BUDGET' && this.refreshCoordinationAttempt(task, attempt)) return;

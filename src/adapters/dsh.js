@@ -14,6 +14,7 @@ import { goalCostRoute } from '../core/goal-cost-budget.js';
 const TASK_TOOLS = ['read', 'write', 'edit', 'bash', 'terminal_open'];
 
 export class DshAdapter {
+  supportsVerifiedTaskPrompt = true;
   bestEffortCost = {
     id: 'dsh-owner-estimate/1',
     start: async input => {
@@ -431,7 +432,8 @@ export class DshAdapter {
       assert(value.stopReason === "completed", "PROVIDER_FAILED", value.diagnostic ?? ("Provider ended with " + value.stopReason));
       return parseResult(value.structured ?? value.output?.filter(b => b.type === "text").map(b => b.text).join("\n"));
     });
-    return { childId: activation.childId, parentId: parentHandle.agent.id, provider: provider.name, model: provider.model, reasoningEffort, result, dispose };
+    return { childId: activation.childId, parentId: parentHandle.agent.id, provider: provider.name, model: provider.model, reasoningEffort, result, dispose,
+      threadMode: 'new' };
   }
   canSteer(attempt) {
     return this.activations.has(attempt.id) && typeof this.ctx.subagents.sendMessage === 'function' || this.paired.canSteer?.(attempt.id) === true;

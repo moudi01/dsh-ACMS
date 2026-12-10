@@ -4,6 +4,7 @@ import { isApprovalPlanner, isCostPlanner } from '../core/plan-approval.js';
 import { costPlanBalance } from '../core/plan-cost-budget.js';
 import { managerTaskRow } from './manager-task-context.js';
 import { digest } from '../core/util.js';
+import { renderDispatchContext } from './dispatch-context.js';
 
 export const ARCHIVE_PROMPT_BYTES = 16 * 1024;
 function archivePromptProjection() {
@@ -53,7 +54,7 @@ export function prepareTaskPrompt(company, task, attempt, options = {}) {
   const requirements = Object.fromEntries(Object.entries(task.requirements ?? {}).filter(([, value]) => value != null && value !== 'none'));
   const contract = {
     attemptId: attempt.id, goal: { id: goal.id, title: goal.title, description: goal.description, acceptance: goal.acceptance,
-      ...(reviewContext || workHandoff ? { constraints: goal.constraints ?? [] } : {}),
+      constraints: goal.constraints ?? [],
       contractVersion: contractVersion(goal), template: template ? { id: template.id, name: template.name, phases: template.phases } : null },
     task: { id: task.id, title: task.title, description: task.description, acceptance: task.acceptance, kind: task.kind,
       ...(Object.keys(requirements).length ? { requirements } : {}), reviewScope: task.reviewScope ?? null },
@@ -129,19 +130,23 @@ export function prepareTaskPrompt(company, task, attempt, options = {}) {
     : `Do the actual work inside the isolated workspace. Return {"outcome":"completed","summary":"...","artifacts":[{"path":"relative/path","title":"..."}]}. Deliver actual files, not only a final message. Do not change the source project outside this workspace. Do not write ACMS metadata, policy, credentials or database. Do not spawn background processes that outlive this run. If division of work is needed, return {"outcome":"decomposed","tasks":[{"key":"...","title":"...","description":"...","acceptance":"...","dependencies":[]}]} instead of spawning unmanaged agents. If truly blocked, return {"outcome":"blocked","kind":"technical" or "human","reason":"...","question":"...","reversibleDefault":"optional safe default already used"}. Solve reversible decisions autonomously. Missing permissions or unique required material require a human interaction, not invented answers.`;
   const management = agent.role === 'manager' ? `To manage and receive actual results, return {"outcome":"managed","actionBatchId":"stable-purpose-v1","summary":"...","actions":[{"command":"agent.save","args":{"name":"Worker","role":"worker","grants":[],"temporary":true}},{"command":"task.create","args":{"goalId":"${goal.id}","parentId":"${task.id}","agentId":"$actions[0].id","title":"Concrete work","description":"...","acceptance":"..."}}]}. Use only commands in role.grants. Each batch must contain 1–10 actions. In the summary give the concrete reason for each new task or repeated review and reuse existing tasks when they meet the need. Supply dependencies directly in task.create using earlier action IDs when possible, or split larger changes into bounded continuation batches. Batch actions run atomically in order; a whole string $actions[0].id references an EARLIER action's returned ID. Do not invent IDs. ACMS commits the batch, automatically wakes you again, and supplies actual results in CONTRACT.managementResults. On that next turn use those IDs to finish your work and deliver files, or submit a different necessary batch (maximum four continuation turns). Reuse the SAME actionBatchId and identical actions on retries: this returns the same IDs without duplicate roles/tasks. Never resubmit committed work with a new ID. A failed batch has no effects; correct the reported error. agent.save may grant only your current effective permissions and the new role's ceiling; workers must have grants: []. Owner policy and new business goals cannot be changed. Select the execution provider/model authorized in your task; do not access ACMS database or credentials. CONTRACT.modelContext lists authorized candidates, their declared capabilities and the owner model preference order. Explicit bindings win; preferences never widen authorization; unknown capabilities must not be treated as supported.` : '';
   const instructions = `You are working inside ACMS (Agent Company Management System). Follow the assigned scope and role. Do not create a new business goal or widen permissions. All scheduling and subagent creation is managed by ACMS. Output exactly one JSON object as your final answer, without a Markdown fence.\n${modes}\n${management}`;
-  const text = `ACMS_ATTEMPT_ID=${attempt.id}\n${instructions}\nCONTRACT:\n${JSON.stringify(contract, null, 2)}`;
-  if (!options.allowContinuation || agent.role !== 'worker' || !['work', 'repair'].includes(task.kind) || !workHandoff?.history?.sha256) return { text };
+  const prefix = `ACMS_ATTEMPT_ID=${attempt.id}\n${instructions}\nCONTRACT:\n`;
+  const prepared = options.contextBudget ? renderDispatchContext(prefix, contract, options.contextBudget) :
+    { text: prefix + JSON.stringify(contract, null, 2) };
+  if (!options.allowContinuation || agent.role !== 'worker' || !['work', 'repair'].includes(task.kind) || !workHandoff?.history?.sha256) return prepared;
   // Only the fields explicitly carried on each continuation may vary. New contract
   // fields and instruction changes invalidate every existing baseline by default.
   const { attemptId, previousFeedback, userAnswer, changeNotifications, ownerConversation, collaboration: materials, ...fixed } = contract;
   const { revision, handoff, ...materialRules } = materials;
+  const additional = prepared.receipt?.materials;
   const evidence = { revision, index: materials.index, indexSha256: collaboration.files?.['context.json'],
-    notes: materials.notes, notesSha256: collaboration.files?.['shared.md'], history: handoff.history };
-  if (!evidence.indexSha256 || !evidence.notesSha256) return { text };
+    notes: materials.notes, notesSha256: collaboration.files?.['shared.md'], history: handoff.history,
+    ...(additional ? { additionalMaterials: { path: additional.path, sha256: additional.sha256 } } : {}) };
+  if (!evidence.indexSha256 || !evidence.notesSha256) return prepared;
   const policy = company.policy(), project = company.store.require('projects', task.projectId);
-  return { text, continuation: { fingerprint: digest([instructions, fixed, materialRules, task.projectId, task.generation,
+  return { ...prepared, continuation: { contextBudget: prepared.receipt, fingerprint: digest([instructions, fixed, materialRules, task.projectId, task.generation,
     task.requirements, agent.revision, policy.allowedProjectRoots, policy.maxArtifactBytes, project.repoRoot,
-    project.mode, project.preparation, project.checks, evidence.notesSha256]), ownerConversation,
+    project.mode, project.preparation, project.checks, evidence.notesSha256, ...(additional ? [additional.sha256] : [])]), ownerConversation,
     state: { attemptId, taskId: task.id, goalId: goal.id, goalContractVersion: contract.goal.contractVersion,
       previousFeedback, userAnswer, changeNotifications, evidence } } };
 }

@@ -841,6 +841,80 @@ test("a replacement CLI monitor resumes checkpoint and events across a persisten
   }
 });
 
+test("monitor resumes a local handoff, stays silent for unchanged policy, and reports scoped cleanup and owner decisions", async t => {
+  const f = await apiFixture(t);
+  const full = f.credential({ goalIds: [f.goal.id], commands: ['status.read', 'events.read'] });
+  const statusOnly = f.credential({ goalIds: [f.goal.id], commands: ['status.read'] });
+  const state = path.join(f.root, 'monitor.sqlite');
+  const run = async (token = full.token, ...args) => {
+    const result = await runChild(['scripts/acms-agent.mjs', 'monitor', '--url', f.api.baseUrl, '--goal', f.goal.id,
+      '--state', state, ...args], { ACMS_AGENT_TOKEN: token });
+    assert.equal(result.code, 0, result.stderr);
+    return result.stdout.trim() ? JSON.parse(result.stdout) : null;
+  };
+  assert.equal((await run()).kind, 'baseline');
+  assert.equal(await run(), null);
+  f.store.transaction(() => f.store.event('goal.fixture.unrelated', f.otherGoal.id, {}, OWNER));
+  const observed = await run(full.token, '--show-state');
+  assert.match(observed.links.events, new RegExp('&after=' + observed.observed.cursor + '$'));
+  f.owner('policy.update', { patch: { maxConcurrent: f.company.policy().maxConcurrent } });
+  assert.equal(await run(), null);
+  const task = f.owner('task.create', { goalId: f.goal.id, title: 'Wait for supplied material' });
+  blockTask(f, task);
+  const block = await run();
+  assert.equal(block.pendingQuestions, 1);
+  assert.ok(block.blockedTaskIds.includes(task.id));
+  const snapshotOnly = await run(statusOnly.token, '--show-state');
+  assert.equal(snapshotOnly.source, 'live-checkpoint');
+  assert.equal(snapshotOnly.lastReport.source, 'saved-report');
+  assert.equal(snapshotOnly.links.events, undefined);
+  f.store.transaction(() => {
+    f.store.put('attempts', { id: 'clean-up', goalId: f.goal.id, taskId: task.id, status: 'completed', cleanupPending: true });
+    f.store.put('goalCostBudgets', { id: f.goal.id, bestEffortAttempt: { id: 'bill', taskId: task.id,
+      status: 'awaiting-receipt', authorizationId: 'excluded' } });
+    f.store.put('goals', { ...f.store.require('goals', f.goal.id), githubFailure: { version: 'v1', head: 'commit', number: 7 } });
+  });
+  const alert = await run(statusOnly.token);
+  assert.deepEqual(alert.cleanupIds, ['clean-up']);
+  assert.deepEqual(alert.attention.pendingCostReceipt, { attemptId: 'bill', taskId: task.id });
+  assert.equal(alert.attention.githubFailure.number, 7);
+  assert.equal(await run(statusOnly.token), null);
+  f.store.transaction(() => {
+    f.store.put('attempts', { ...f.store.require('attempts', 'clean-up'), cleanupPending: false });
+    f.store.put('goalCostBudgets', { id: f.goal.id, bestEffortAttempt: null });
+    f.store.put('goals', { ...f.store.require('goals', f.goal.id), githubFailure: null });
+  });
+  const recovered = await run(statusOnly.token);
+  assert.deepEqual(recovered.cleanupIds, []);
+  assert.equal(recovered.attention.githubFailure, null);
+  assert.equal(recovered.attention.pendingCostReceipt, null);
+  assert.equal(await run(), null);
+  f.store.transaction(() => f.store.put('verifications', { id: 'failed-first-run', taskId: task.id,
+    kind: 'checks', passed: false, artifactHash: 'same-version' }));
+  assert.deepEqual((await run()).newFailedChecks, [{ id: 'failed-first-run', taskId: task.id, artifactHash: 'same-version' }]);
+  f.store.transaction(() => {
+    for (let i = 0; i < 25; i++) f.store.put('verifications', { id: 'successful-later-' + i, taskId: task.id,
+      kind: 'checks', passed: true, artifactHash: 'same-version' });
+    f.store.event('task.failed', task.id, {}, OWNER);
+  });
+  const narrow = await run(statusOnly.token, '--show-state');
+  assert.ok(narrow.eventCursor < narrow.observed.cursor);
+  assert.equal(narrow.lastReport.version === narrow.version, false);
+  const missed = await run();
+  assert.deepEqual(missed.events.map(e => e.type), ['task.failed']);
+  assert.deepEqual(missed.newFailedChecks, []);
+  assert.equal(await run(), null);
+  const db = new DatabaseSync(state);
+  try {
+    const record = JSON.parse(db.prepare('SELECT record FROM monitor WHERE goal=?').get(f.goal.id).record);
+    record.cursor += 100;
+    db.prepare('UPDATE monitor SET record=? WHERE goal=?').run(JSON.stringify(record), f.goal.id);
+  } finally { db.close(); }
+  assert.equal((await run()).kind, 'rebaseline');
+  assert.equal(await run(), null);
+  assert.deepEqual(Object.values(f.calls), [0, 0, 0, 0, 0]);
+});
+
 test("CLI discovers, submits with a stable key, and replays", async t => {
   const f = await apiFixture(t);
   const c = f.credential();

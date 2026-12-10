@@ -24,17 +24,34 @@ const adapterFor = (company, dataDir) => new DshAdapter({ get: () => null, subag
   { paired: new PairedRuntimes(company, dataDir) });
 const readLog = async file => (await readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
 
+async function deliverInputDocuments({ task }) {
+  const artifacts = ['one.md', 'two.md', 'three.md', 'four.md'].map(name => ({ path: name, title: name }));
+  for (const item of artifacts) await writeFile(path.join(task.workspace.path, item.path), item.title);
+  return { outcome: 'completed', artifacts, summary: 'Four prerequisite documents.' };
+}
+
 for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-contract', 'capability-change', 'legacy-receipt',
   'changed-material', 'late-material', 'summary-view', 'active-completed', 'active-empty', 'active-after-resume',
-  'history-cycle', 'compaction-only', 'active-unfinished', 'foreign-cycle']) {
+  'history-cycle', 'compaction-only', 'active-unfinished', 'foreign-cycle', 'budget-delta', 'budget-full',
+  'references-retained', 'references-inline', 'pre-budget-receipt', 'unconfirmed-budget-receipt']) {
   test(`worker resumes after an owner material gate and host restart: ${behavior}`, { skip: process.platform !== 'win32' }, async t => {
-    const f = await fixture(t), log = path.join(f.root, 'actual-requests.jsonl');
+    const references = behavior.startsWith('references-');
+    const f = await fixture(t, references ? deliverInputDocuments : undefined);
+    const log = path.join(f.root, 'actual-requests.jsonl');
     const runner = behavior === 'runner';
     const model = { id: 'paired:continuation-fixture', name: 'Fixed protocol peer', model: 'fixture-model',
-      persistent: !runner, command: process.execPath, args: [peer, runner ? 'runner' : 'app-server', log, behavior],
+      persistent: !runner, command: process.execPath, args: [peer, runner ? 'runner' : 'app-server', log, behavior === 'budget-full' ? 'no-history' : behavior],
       reasoningEffort: 'high', ...(!runner ? { runtime: 'codex-app-server' } : {}) };
     f.store.transaction(() => f.store.put('externalModels', model));
-    const task = f.task({ description: ('固定的长合同：保存原始依据、经核实的版本和对应验收记录。\n').repeat(60), acceptance });
+    const prerequisite = references && f.task({ title: 'Deliver four input documents' });
+    const task = f.task({ description: ('固定的长合同：保存原始依据、经核实的版本和对应验收记录。\n').repeat(60), acceptance,
+      dependencies: prerequisite ? [prerequisite.id] : [] });
+    if (references) {
+      f.command('task.pause', { id: task.id });
+      f.command('policy.update', { patch: { contextBudgetsByProvider: [{ provider: model.id, limitKiB: 0, retention: 'references' }] } });
+      await f.start();
+      await until(() => f.store.require('tasks', prerequisite.id).status === 'succeeded' && !f.engine.live.size);
+    }
     f.store.transaction(() => {
       for (let i = 0; i < 40; i++) f.store.put('attempts', { id: 'historical-' + i, taskId: task.id,
         taskGeneration: task.generation, goalContractVersion: task.goalContractVersion, status: 'completed',
@@ -44,7 +61,8 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
     const chat = new Conversations(f.company, f.engine, f.engine.adapter, f.dataDir);
     const { id: conversationId } = chat.open({ agentId: task.agentId, taskId: task.id });
     chat.send({ conversationId, requestId: 'prior-message', text: oldMessage, mode: 'queue' });
-    await f.start();
+    if (references) f.command('task.resume', { id: task.id });
+    else await f.start();
     const diagnostics = () => ({ ...taskWaitDiagnostics(f, task.id)(), error: f.engine.lastError,
       summary: f.store.list('attempts').filter(a => a.execution).at(-1)?.summary });
     await until(() => !f.engine.live.size && f.store.list('interactions').find(i => i.taskId === task.id && i.kind === 'human'), 45000, diagnostics);
@@ -60,6 +78,19 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
     await f.engine.tick();
     assert.equal((await readLog(log)).filter(r => r.text).length, 1);
     await f.engine.stop();
+    if (references) {
+      const contract = JSON.parse(first[0].text.split('CONTRACT:\n')[1]);
+      assert.equal(contract.inputArtifacts.length, 2);
+      const file = path.join(contract.workspace, contract.additionalMaterials.path);
+      const raw = await readFile(file, 'utf8');
+      assert.equal(digest(raw), contract.additionalMaterials.sha256);
+      assert.equal(JSON.parse(raw).sections.inputArtifacts.length, 4);
+      if (behavior === 'references-inline') {
+        await writeFile(file, 'outdated evidence from the prior dispatch');
+        f.command('policy.update', { patch: { contextBudgetsByProvider: [] } });
+      }
+    }
+    if (behavior.startsWith('budget-')) f.command('policy.update', { patch: { contextBudgetsByProvider: [{ provider: model.id, limitKiB: 4 }] } });
     let changeNotice;
     if (behavior === 'late-material' || behavior.startsWith('active-')) {
       const sibling = f.task({ agentId: task.agentId });
@@ -73,6 +104,24 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
     if (behavior === 'legacy-receipt') f.store.transaction(() => {
       const first = f.store.list('attempts').find(a => a.execution);
       const { taskPrompt, ...legacy } = first; f.store.put('attempts', legacy);
+    });
+    if (behavior === 'pre-budget-receipt' || behavior === 'unconfirmed-budget-receipt') f.store.transaction(() => {
+      const saved = f.store.list('attempts').find(a => a.execution);
+      const { additionalMaterials, ...evidence } = saved.taskPrompt.evidence;
+      const { promptContext, ...legacy } = saved;
+      const taskPrompt = { ...saved.taskPrompt, evidence };
+      if (behavior === 'pre-budget-receipt') {
+        // Recreate the original contract fingerprint independently of today's renderer.
+        const [prefix, json] = first[0].text.split('\nCONTRACT:\n');
+        const instructions = prefix.slice(prefix.indexOf('\n') + 1);
+        const { attemptId, previousFeedback, userAnswer, changeNotifications, ownerConversation, collaboration, ...fixed } = JSON.parse(json);
+        const { revision, handoff, ...rules } = collaboration;
+        const policy = f.company.policy(), project = f.store.require('projects', task.projectId);
+        taskPrompt.fingerprint = digest([instructions, fixed, rules, task.projectId, task.generation,
+          task.requirements, f.store.require('agents', task.agentId).revision, policy.allowedProjectRoots, policy.maxArtifactBytes,
+          project.repoRoot, project.mode, project.preparation, project.checks, evidence.notesSha256]);
+      }
+      f.store.put('attempts', { ...legacy, ...(behavior === 'unconfirmed-budget-receipt' ? { promptContext } : {}), taskPrompt });
     });
     f.command('task.resume', { id: task.id });
 
@@ -104,6 +153,16 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
         assert.equal(store.require('notifications', changeNotice.id).status, 'pending');
         const hold = store.list('interactions').find(i => i.taskId === task.id && i.status === 'pending');
         assert.match(hold.question, /fixture-thread-a/);
+        return;
+      }
+      if (behavior === 'budget-full') {
+        await until(() => store.require('tasks', task.id).blocker?.kind === 'context-budget' && !engine.live.size, 45000, diagnostics);
+        const held = store.list('attempts').filter(a => a.execution).at(-1);
+        assert.equal(held.promptContext.limitBytes, 4096);
+        assert.ok(held.promptContext.preparedBytes > held.promptContext.limitBytes);
+        assert.equal(held.promptContext.submittedBytes, undefined);
+        assert.equal(store.require('conversationMessages', latestOwnerMessage.id).status, 'queued');
+        assert.equal((await readLog(log)).filter(row => row.method === 'turn/start').length, 1);
         return;
       }
       await until(() => store.require('tasks', task.id).status === 'succeeded' && !engine.live.size, 45000, diagnostics);
@@ -142,7 +201,18 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
           assert.equal(attempts[0].taskPrompt.utf8Bytes, bytes[0]);
           assert.equal(attempts[0].taskPrompt.sha256, digest(one.text));
         }
-        const retained = behavior === 'retained' || behavior === 'foreign-cycle';
+        const retained = ['retained', 'foreign-cycle', 'budget-delta', 'references-retained', 'pre-budget-receipt'].includes(behavior);
+        if (behavior === 'references-inline') {
+          const contract = JSON.parse(two.text.split('CONTRACT:\n')[1]);
+          assert.equal(contract.additionalMaterials, undefined);
+          assert.deepEqual(contract.inputArtifacts.map(item => item.title).sort(), ['four.md', 'one.md', 'three.md', 'two.md']);
+        }
+        if (behavior === 'budget-delta') {
+          assert.ok(attempts[1].promptContext.preparedBytes > 4096);
+          assert.equal(attempts[1].promptContext.submittedBytes, bytes[1]);
+          assert.ok(bytes[1] <= 4096);
+          assert.equal(attempts[1].taskPrompt.threadMode, 'resumed');
+        }
         assert.equal(attempts[1].taskPrompt.mode, retained ? 'delta' : 'full');
         const openings = ['thread/start', behavior === 'edited-contract' ? 'thread/start' : 'thread/resume'];
         if (behavior === 'missing') openings.push('thread/start');
@@ -154,6 +224,11 @@ for (const behavior of ['runner', 'no-history', 'retained', 'missing', 'edited-c
           assert.equal(two.text.includes(oldMessage) || two.text.includes(acceptance), false);
           assert.ok(bytes[1] < bytes[0] / 2);
           const workspace = store.require('tasks', task.id).workspace.path;
+          if (behavior === 'references-retained') {
+            const reference = delta.evidence.additionalMaterials;
+            assert.equal(reference.sha256, attempts[0].taskPrompt.evidence.additionalMaterials.sha256);
+            assert.equal(digest(await readFile(path.join(workspace, reference.path), 'utf8')), reference.sha256);
+          }
           const history = await readFile(path.join(workspace, delta.evidence.history.path), 'utf8');
           assert.equal(digest(history), delta.evidence.history.sha256); assert.ok(history.includes(acceptance));
           assert.ok(history.includes('historical-39'));
