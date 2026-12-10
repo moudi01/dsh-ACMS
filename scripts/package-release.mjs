@@ -100,6 +100,13 @@ async function buildCandidate(staging, commit, workflow) {
 
   const pkg = await readJson(path.join(extracted, 'package.json'));
   const runtime = await readJson(path.join(extracted, 'packages/codex-runtime/package.json'));
+  assert.equal(pkg.private, true, 'The ACMS package must retain the private setting for this release');
+  assert.equal(pkg.license, 'UNLICENSED', 'Unexpected original ACMS license');
+  assert.equal(runtime.license, 'MIT', 'Unexpected bundled Codex runtime license');
+  for (const name of ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'packages/codex-runtime/LICENSE']) {
+    assert((await readFile(path.join(source, name))).equals(await readFile(path.join(extracted, name))),
+      `Packaged ${name} differs from the source commit`);
+  }
   const requirements = { node: pkg.engines?.node, dsh: pkg.engines?.dsh, codexCli: runtime.dependencies?.['@openai/codex'] };
   for (const [name, version] of Object.entries(requirements)) {
     assert(typeof version === 'string' && version.trim(), `Package must declare its ${name} version requirement`);
@@ -107,13 +114,14 @@ async function buildCandidate(staging, commit, workflow) {
   const codexCli = await verifyPackage(extracted, requirements.codexCli);
   const manifest = {
     schemaVersion: 1,
-    package: { name: pkg.name, version: pkg.version, license: pkg.license },
+    package: { name: pkg.name, version: pkg.version, license: pkg.license, private: pkg.private },
+    bundledRuntime: { name: runtime.name, version: runtime.version, license: runtime.license },
     commit,
     workflow,
     releaseNotesInPackage,
     build: { platform: process.platform, arch: process.arch, node: process.versions.node, npm: npm(['--version'], source).trim(), codexCli },
     requirements,
-    checks: ['required package files', 'extracted npm ci', 'host entry', 'DSH client entry', 'Codex runtime entry', 'Codex CLI --version'],
+    checks: ['required package files', 'private package and third-party licenses', 'extracted npm ci', 'host entry', 'DSH client entry', 'Codex runtime entry', 'Codex CLI --version'],
     files: await Promise.all([packed.filename, lockfile].map(name => describeFile(staging, name))),
   };
 

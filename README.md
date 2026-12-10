@@ -166,4 +166,4 @@ D:\ACMS/                     仓库根目录（本地路径因安装位置而异
 
 运行数据、数据库、认证、测试 host token、个人线程与 `.acms-lab` 均被 `.gitignore` 排除。提交前检查 `git status`；不要把运行数据目录加入仓库。
 
-项目尚未选定开源许可证：原始 ACMS 代码暂为 `UNLICENSED`。上传到 GitHub 不等于授予开源许可；确定许可证后更新根 `LICENSE` 和 `package.json`。内置 Codex 运行库保留其 MIT 许可，见 [第三方说明](THIRD_PARTY_NOTICES.md)。
+所有者确认本版本沿用私有许可。原始 ACMS 代码标记为 `UNLICENSED`，根 npm 包设置为 `private: true`。内置 Codex 运行库保留 MIT 许可，其他组件沿用各自许可。[原始代码许可](LICENSE) · [第三方说明](THIRD_PARTY_NOTICES.md)
